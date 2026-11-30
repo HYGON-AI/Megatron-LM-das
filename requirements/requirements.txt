@@ -36,3 +36,6 @@ torchx
 diffusers
 qwen_vl_utils
 torchdata
+qwen_omni_utils
+audioread
+decord
