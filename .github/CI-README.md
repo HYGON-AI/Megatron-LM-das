@@ -97,13 +97,32 @@ Bridge 子模块，再设置 `PYTHONPATH`。PR 将 `BUCKET=tests/unit_tests` 传
 ## 镜像
 
 `.github/workflows/docker-image.yml` 负责构建并推送训练镜像，每次构建同时推送带时间戳
-的 tag 和滚动 tag `0.18.2-latest`。
+的 tag 和滚动 tag `0.18.2-latest`（实际为 `<harbor>/megatron:latest`）。
+
+本仓库不配 schedule：GitHub 对 schedule 是 best-effort（实测会推迟 4.5–6.5 小时），夜间
+构建改由 ciimage 仓（内网 GitLab）的定时流水线在每天 00:00（北京时间）调
+`workflow_dispatch` 触发，见 ciimage 仓的 `ci/trigger_megatron_nightly_image.yml`。临时补
+构建直接在本仓库 Actions 里点 Run workflow。
+
+### 超节点（sf_b075）镜像
+
+构建 job 结束前会把本次镜像的完整 tag 归档成 artifact（`image-tag-megatron` / `tag.txt`）。
+ciimage 的定时流水线等本 workflow 的 `build` job 成功后取该 tag，执行
+`ciimage convert sf_b075 <tag>` 在训练镜像上叠加 shca 驱动 / UCX / OpenMPI / RCCL，转出
+`megatron:<版本>-<OS>-dtk<线>-py<py>-sf_b075-<时间戳>`，推送后登记 DashHub 镜像记录，并另推
+短形式别名 `megatron:<版本>-sf_b075-latest`（随最近一次推送变化，结果上报请引用带时间戳的
+完整 tag）。
+
+artifact 名、文件名 `tag.txt`、job 名 `build` 是跨仓约定，改名时要同步改 ciimage 仓的
+`ci/convert_megatron_nightly.yml`。
 
 测试 workflow 通过仓库变量 `DAS_HCU_CI_IMAGE` 消费该滚动 tag，不再需要在每次构建后手工
-更新 digest。
+更新 digest。超节点机型把 `DAS_HCU_CI_IMAGE` 指到对应的 `<版本>-sf_b075-latest` 或带时间戳的
+sf_b075 tag 即可。
 
 HCU runner 主机上有一个每天 01:30 触发的 systemd user timer
 (`docker-pull-megatron.timer`)，负责把滚动 tag 拉到本地，并只保留最近 3 个构建以控制磁盘
-占用。构建 workflow 在 00:40 前后完成推送，因此拉取时取到的即为当日镜像。
+占用。构建 workflow 在 00:40 前后完成推送（定时由 ciimage 流水线在 00:00 触发），因此拉取时
+取到的即为当日镜像。
 
 若需临时回退到某个历史构建，把 `DAS_HCU_CI_IMAGE` 改成对应的时间戳 tag 即可。
