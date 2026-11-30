@@ -35,3 +35,7 @@ nemo_run==0.4.0
 torchx
 diffusers
 qwen_vl_utils
+torchdata
+qwen_omni_utils
+audioread
+decord

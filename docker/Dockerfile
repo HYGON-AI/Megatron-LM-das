@@ -146,7 +146,7 @@ RUN : "${PIP_INDEX_URL:?PIP_INDEX_URL build argument is required (如 .../nightl
     '# usage: das-install <pkg>[==<ver>] <torch_tag>' \
     'pkg=$1 tag=$2 prefix=' \
     'if [[ "$pkg" == *==* ]]; then prefix="${pkg#*==}"; pkg="${pkg%%==*}"; fi' \
-    'ver=$(pip index versions "$pkg" 2>/dev/null | grep -oP "${prefix}[^ ()]*${tag}[^ ()]*" | head -1)' \
+    'ver=$(pip index versions --pre "$pkg" 2>/dev/null | grep -oP "${prefix}[^ ()]*${tag}[^ ()]*" | head -1)' \
     '[ -z "$ver" ] && echo "Error: No version for $pkg matching $tag" && exit 1' \
     'echo "Installing $pkg==$ver"' \
     'pip install --no-cache-dir --extra-index-url https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com "$pkg==$ver"' \
@@ -187,6 +187,7 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && das-install tilelang ${TORCH_TAG} \
     && das-install byte-flux ${TORCH_TAG} \
     && das-install causal-conv1d ${TORCH_TAG} \
+    && das-install torchcodec ${TORCH_TAG} \
     && pip cache purge \
     && rm -f /usr/local/bin/das-install
 
