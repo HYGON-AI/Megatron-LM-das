@@ -1,10 +1,13 @@
 name: docker-image
 
+# 本仓库不再配 schedule: GitHub 对 schedule 是 best-effort(实测会推迟 4.5-6.5 小时),
+# 夜间镜像改由 ciimage 仓(内网 GitLab)的定时流水线按点调 workflow_dispatch 触发
+# (ciimage/ci/trigger_megatron_nightly_image.yml)。触发方会等本 workflow 的 build job
+# 成功, 再用其归档的完整 tag 转出 sf_b075 超节点镜像并登记 DashHub
+# (ciimage/ci/convert_megatron_nightly.yml)。
+# 临时补构建直接在本仓库 Actions 里点 Run workflow。
 on:
   workflow_dispatch:
-  schedule:
-    # 每天晚上 12 点（北京时间），GitHub cron 使用 UTC 时间
-    - cron: "0 16 * * *"
 
 env:
   # HARBOR_SITE / HARBOR_NAMESPACE / PIP_HOST / RESOURCE_SERVER_URL
@@ -76,6 +79,21 @@ jobs:
         run: |
           docker push "${{ vars.HARBOR_SITE }}/${{ vars.HARBOR_NAMESPACE }}/${IMAGE_TAG}"
           docker push "${{ vars.HARBOR_SITE }}/${{ vars.HARBOR_NAMESPACE }}/${LATEST_TAG}"
+
+      # 归档本次镜像的完整 tag(含 Harbor 前缀), 供下游 ciimage 取用:
+      # ciimage 的 convert_megatron_nightly 用 scripts/github_run.py wait-tag 等本 job
+      # 成功后下载 artifact(image-tag-megatron / tag.txt), 再 ciimage convert sf_b075
+      # 转出超节点镜像。artifact 名、tag.txt、job 名 build 是跨仓约定, 改名要同步改
+      # ciimage 仓的 ci/convert_megatron_nightly.yml。
+      - name: Save image tag
+        id: save_tag
+        run: |
+          echo "${{ vars.HARBOR_SITE }}/${{ vars.HARBOR_NAMESPACE }}/${IMAGE_TAG}" > tag.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-tag-megatron
+          path: tag.txt
+          retention-days: 3
 
       - name: 登记 DashHub 镜像记录 (record)
         # 在刚构建的镜像里起临时容器装 cinotificate 并执行 --record_image 上报 DashHub
