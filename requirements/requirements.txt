@@ -1,5 +1,5 @@
 trl
-transformers==5.16.1
+transformers
 packaging
 six
 regex
@@ -31,7 +31,7 @@ uvicorn
 pytest-mock
 megatron-energon
 emerging-optimizers
-nemo_run==0.4.0
+nemo_run
 torchx
 diffusers
 qwen_vl_utils
