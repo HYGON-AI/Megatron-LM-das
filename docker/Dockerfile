@@ -192,11 +192,9 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && rm -f /usr/local/bin/das-install
 
 COPY requirements/requirements.txt /tmp/requirements.txt
-# requirements / ms-swift / mcore-bridge 一次交给 resolver, 避免后一次安装静默升降前一次装好的版本
 RUN pip install --no-cache-dir \
         -r /tmp/requirements.txt \
-        ms-swift==4.6.0 \
-        mcore-bridge==1.6.5 \
+        amdsmi==1.0.0+630c16a6.dirty \
     && pip check \
     && pip cache purge \
     && rm -f /tmp/requirements.txt
