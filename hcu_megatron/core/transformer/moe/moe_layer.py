@@ -423,7 +423,7 @@ def moe_layer_forward_wrapper(moe_layer_foward_func):
         intermediate_tensors=None,
         padding_mask: Optional[torch.Tensor] = None,
     ):
-        if self.eplb_enabled and getattr(self.eplb_manager, 'ultraep_active', True):
+        if getattr(self, 'eplb_enabled', False) and getattr(self.eplb_manager, 'ultraep_active', True):
             return _ultraep_forward(self, hidden_states, padding_mask)
 
         if getattr(self.config, "moe_enable_echo", False):

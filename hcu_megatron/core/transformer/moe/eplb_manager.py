@@ -48,12 +48,7 @@ class EPLBManager:
         if getattr(config, 'moe_ultraep_adaptive', False):
             from hcu_megatron.training.ultraep_adaptive import AdaptiveConfig
 
-            self.adaptive_config = AdaptiveConfig(
-                samples=getattr(config, 'moe_ultraep_adaptive_samples', 3),
-                max_samples=getattr(config, 'moe_ultraep_adaptive_max_samples', 5),
-                min_speedup=getattr(config, 'moe_ultraep_adaptive_min_speedup', 0.01),
-                max_calibration_steps=getattr(config, 'moe_ultraep_adaptive_max_calibration_steps', 48),
-            )
+            self.adaptive_config = AdaptiveConfig.from_args(config)
         self.ultraep_active = self.adaptive_config is None
 
         self.num_local_master_experts = config.num_moe_experts // self.num_ranks
@@ -194,6 +189,36 @@ class EPLBManager:
         for module, fields in (ultraep_state if self.ultraep_active else baseline_state):
             for name, value in fields.items():
                 setattr(module, name, value)
+
+    def observe_logical_load(self, hooks):
+        """Count pre-reroute assignments by original expert owner on this sampled step."""
+        device = self._adaptive_layers[0][0].router.weight.device
+        packet = torch.zeros((len(self._adaptive_layers), self.num_ranks + 2),
+                             device=device, dtype=torch.int64)
+
+        def observe(row):
+            def hook(router, args, output):
+                routing = output[1]
+                loads = routing.reshape(-1, self.num_ranks, self.num_local_master_experts)
+                row[:-2].add_(loads.sum(dim=(0, 2), dtype=torch.int64))
+                row[-2].add_(1)
+            return hook
+
+        for row, (layer, _, _) in zip(packet, self._adaptive_layers):
+            handle = layer.router.register_forward_hook(observe(row))
+            hooks.callback(handle.remove)
+        return packet
+
+    def logical_load_ratio(self, packet):
+        """Return peak/mean rank load, or zero for missing/inconsistent router calls."""
+        packet[:, -1] = packet[:, -2].square()
+        torch.distributed.all_reduce(packet, group=self.group)
+        counts = packet[:, -2]
+        valid = ((counts > 0) & (counts.square() == self.num_ranks * packet[:, -1])).all()
+        # Different layers may have different hot ranks.
+        loads = packet[:, :-2].sort(dim=1).values.sum(dim=0).double()
+        total = loads.sum()
+        return torch.where(valid & (total > 0), loads.max() * self.num_ranks / total.clamp_min(1), 0.)
 
     def set_ultraep_active(self, active: bool, *, synchronize=True):
         """Switch only after a complete step; shared parameter storage stays fixed."""

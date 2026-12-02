@@ -126,11 +126,12 @@ ULTRA_EP_GRAD_REDUCE_NUM_SMS
 ```
 
 功能默认关闭。开启后先预热 baseline，再交替比较 baseline 与 UltraEP 的完整
-`train_step` 耗时，选择后固定启用或关闭。可与 `--moe-ultraep-autotune` 联用：
+`train_step` 耗时，选出初始模式。训练继续后，Megatron 定期观察 EPLB 重排前的逻辑路由负载。可与 `--moe-ultraep-autotune` 联用：
 先调优通信参数，再进行比较；未开启 autotune 时使用默认或手动指定的通信参数。
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
+| `--moe-ultraep-adaptive-check-interval` | 4 | 初选后每隔多少个完整训练步检查一次负载，最小值为 1 |
 | `--moe-ultraep-adaptive-samples` | 3 | 每种模式的有效样本数，奇数且至少 3 |
 | `--moe-ultraep-adaptive-max-samples` | 5 | 补样上限，奇数且不小于初始样本数 |
 | `--moe-ultraep-adaptive-min-speedup` | 0.01 | 启用所需的最小完整步耗时改善比例 |
@@ -139,12 +140,15 @@ ULTRA_EP_GRAD_REDUCE_NUM_SMS
 - 各 rank 完整步耗时先取 MAX，再按样本中位数计算收益。默认收益达到 1% 且
   3 组配对均胜出时提前启用；结果有分歧时补到最多 5 组，最终按中位收益决定。
 - 无效步不计入评分但消耗预算。预算耗尽时只使用完整配对；样本不足或收益
-  未达门槛则选择 baseline，校准期间负载配置变化也回退 baseline。
+  未达门槛则选择 baseline，序列长度或微批配置变化时从 baseline 重新校准。
 - 支持 TP/PP，要求 CP1/ETP1、无 bias 的 BF16 TE SwiGLU grouped experts、alltoall，
   要求开启梯度累积融合。不支持 EP overlap、CUDA graph、重计算、延迟 wgrad、
   shared-expert overlap、latent MoE、MTP 和 TE op fuser。
-- 未开启 UltraEP 时自动关闭 adaptive。校准结束后停止额外计时、同步和决策
-  collective，rank 0 输出选择结果；重启后重新校准。回退后保留副本显存。
+- 以每层原始专家所属 EP rank 的 token 分配量统计负载。连续两次采样显示
+  baseline 下负载更偏斜，或 UltraEP 下负载更均衡时，触发完整训练步复测。
+  两种模式各计时两步，切换后的过渡步不评分。两组负载可比且收益一致才更新选择。
+- 未开启 UltraEP 时自动关闭 adaptive。初选后，常态下仅采样步收集路由负载，
+  仅复测期间重新计时。rank 0 输出复测事件与选择结果。回退后保留副本显存。
 
 示例使用 `examples/qwen3/train_qwen3_30B_A3B_ultraep.sh`，启动方式沿用
 `examples/qwen3/run_qwen.sh`；回归测试见 `tests/unit_tests/moe/test_ultraep_framework.py`。

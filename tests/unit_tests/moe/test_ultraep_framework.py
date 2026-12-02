@@ -176,6 +176,35 @@ class TestUltraEPFeature:
 
 
 class TestEPLBManager:
+    def test_logical_load_across_layers_and_microbatches(self, monkeypatch):
+        from contextlib import ExitStack
+
+        class Router(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.ones(1))
+
+            def forward(self, routing):
+                return None, routing
+
+        manager = eplb_manager_module.EPLBManager.__new__(eplb_manager_module.EPLBManager)
+        layers = [SimpleNamespace(router=Router()) for _ in range(2)]
+        manager._adaptive_layers = [(layer, None, None) for layer in layers]
+        manager.num_ranks, manager.num_local_master_experts, manager.group = 2, 2, object()
+        # The other EP worker has identical input, so SUM doubles the packet.
+        monkeypatch.setattr(dist, 'all_reduce', lambda packet, group: packet.mul_(2))
+        routing = torch.tensor([[True, True, False, False]])
+        with ExitStack() as hooks:
+            packet = manager.observe_logical_load(hooks)
+            for _ in range(3):
+                layers[0].router(routing)
+                layers[1].router(routing.flip(dims=(1,)))
+        assert manager.logical_load_ratio(packet).item() == 2.0
+        with ExitStack() as hooks:
+            packet = manager.observe_logical_load(hooks)
+            layers[0].router(routing)
+        assert manager.logical_load_ratio(packet).item() == 0.0
+
 
     def test_grad_reduce_invalidates_reused_ws_task_metadata(self, monkeypatch):
         manager = eplb_manager_module.EPLBManager.__new__(eplb_manager_module.EPLBManager)
@@ -546,7 +575,7 @@ class TestMoELayerUltraEP:
         wrapped = moe_layer.moe_layer_forward_wrapper(original)
         layer = SimpleNamespace(
             eplb_enabled=ultraep_enabled, eplb_manager=SimpleNamespace(ultraep_active=False),
-            training=False, experts_recompute=False, router_recompute=False,
+            config=SimpleNamespace(moe_enable_echo=False), training=False, experts_recompute=False, router_recompute=False,
         )
         hidden = torch.ones(1)
         assert wrapped(layer, hidden, intermediate_tensors="i", padding_mask="p") == (
@@ -570,7 +599,7 @@ class TestMoELayerUltraEP:
         )
         experts = MagicMock(return_value=(dispatched * 2, None))
         layer = SimpleNamespace(
-            eplb_enabled=False, training=False, token_dispatcher=dispatcher, experts=experts,
+            eplb_enabled=False, config=SimpleNamespace(moe_enable_echo=False), training=False, token_dispatcher=dispatcher, experts=experts,
             router_recompute=recompute == 'router', experts_recompute=recompute == 'experts',
             shared_experts_compute=lambda hidden: None,
             route=lambda hidden, mask: (probs, routing),
@@ -713,12 +742,13 @@ class TestAutotuneTrainStep:
             manager.autotune_iteration_end.assert_called_once_with(125.0 if timed else None)
 
     @pytest.mark.parametrize('has_local_manager', [True, False])
-    def test_adaptive_bridge_reuses_timer_and_stops_after_selection(self, monkeypatch, has_local_manager):
+    def test_adaptive_bridge_skips_unsampled_steps_after_selection(self, monkeypatch, has_local_manager):
         from hcu_megatron.training import ultraep_autotune as bridge
         from hcu_megatron.core.transformer.moe import eplb_manager
 
         manager = SimpleNamespace(
             adaptive_config=AdaptiveConfig(), adaptive_controller=None, ultraep_active=False,
+            observe_logical_load=lambda hooks: None, logical_load_ratio=lambda packet: torch.ones(()),
             autotune_collecting=False, autotune_iteration_end=lambda elapsed: None,
         )
         manager.set_ultraep_active = lambda active, **kw: setattr(manager, 'ultraep_active', active)
@@ -751,6 +781,39 @@ class TestAutotuneTrainStep:
             wrapped(config=config)
             assert synchronize.call_count == count
             assert all_reduce.call_count == collectives
+
+
+class TestOnlineComparison:
+    @pytest.mark.parametrize("initial", [False, True])
+    def test_drift_probes_both_modes_then_reverses(self, initial):
+        from hcu_megatron.training.ultraep_adaptive import OnlineComparison
+
+        policy = OnlineComparison(initial, 2.0, 0.01)
+        for origin, ratio in ((initial, 1.0 if initial else 3.0),
+                              (not initial, 3.0 if initial else 1.0)):
+            assert policy.observe(ratio, None, True) is None
+            assert policy.observe(ratio, None, True) == "probe_requested"
+            for active in (origin, origin, not origin, not origin, not origin):
+                assert policy.active == active
+                elapsed = 1000 if policy.settling else (100 if active == origin else 90)
+                event = policy.observe(ratio, elapsed, True)
+            assert event == "probe_decided" and policy.active != origin
+
+    def test_unmatched_load_and_invalid_steps_keep_original_mode(self):
+        from hcu_megatron.training.ultraep_adaptive import OnlineComparison
+
+        policy = OnlineComparison(False, 1.0, 0.01)
+        for _ in range(2):
+            policy.observe(2.0, None, True)
+        for ratio in (2, 2, 4, 4, 4):
+            event = policy.observe(ratio, 90 if policy.active else 100, True)
+        assert event == "probe_inconclusive" and not policy.active
+        for _ in range(6):
+            policy.observe(2, None, True)
+        assert policy.probing
+        for _ in range(10):
+            event = policy.observe(0, None, False)
+        assert event == "probe_inconclusive" and not policy.active
 
 
 class TestUltraEPAdaptivePolicy:
@@ -887,7 +950,8 @@ def _hot_router(self, hidden_states, padding_mask=None):
     logits = torch.nn.functional.linear(flat.float(), self.weight.float())
     # Fixed hot expert IDs avoid discontinuous route changes from one-ULP BF16
     # weight differences; probabilities and router gradients remain learned.
-    first = (torch.arange(flat.shape[0], device=flat.device) % 2) * 2
+    pairs = getattr(self, "test_expert_pairs", 2)
+    first = (torch.arange(flat.shape[0], device=flat.device) % pairs) * 2
     indices = torch.stack((first, first + 1), dim=-1)
     probs = torch.zeros_like(logits).scatter(1, indices, torch.softmax(logits.gather(1, indices), dim=-1))
     routing = torch.zeros_like(logits, dtype=torch.bool).scatter(1, indices, True)
@@ -914,6 +978,7 @@ def model_environment(_ultraep_distributed):
             'num_layers': 2, 'hidden_size': 128, 'num_attention_heads': 4,
             'micro_batch_size': 1, 'seq_length': 16, 'global_batch_size': 32,
             'gradient_accumulation_fusion': True, 'data_parallel_size': 8,
+            'gtp_weight_remat_size': 1,
         })
         Utils.initialize_model_parallel(expert_model_parallel_size=8)
         tensor_parallel.model_parallel_cuda_manual_seed(123)
@@ -1136,4 +1201,15 @@ class TestUltraEPAdaptiveModelEP8:
         results = [None] * 8
         torch.distributed.all_gather_object(results, result)
         assert all(item == result for item in results)
+        # Make the same model's logical load drift in the direction that
+        # challenges its measured winner. Both arms use real optimizer steps.
+        for layer in module.decoder.layers:
+            layer.mlp.router.test_expert_pairs = 8 if result['enabled'] else 1
+        modes.clear()
+        for _ in range(2 * manager.adaptive_config.check_interval + 5):
+            wrapped()
+        assert set(modes) == {True, False}
+        final_modes = [None] * 8
+        torch.distributed.all_gather_object(final_modes, manager.ultraep_active)
+        assert all(mode == manager.ultraep_active for mode in final_modes)
         del previous_managers

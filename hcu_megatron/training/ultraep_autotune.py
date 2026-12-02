@@ -4,6 +4,7 @@
 
 import math
 import time
+from contextlib import ExitStack
 from functools import wraps
 
 import torch
@@ -14,7 +15,7 @@ def ultraep_autotune_train_step_wrapper(train_step_func):
 
     The wrapped function already includes Megatron forward/backward and the
     optimizer step. Device synchronization is deliberately limited to active
-    calibration iterations; the disabled and completed paths call the
+    calibration and comparison iterations; unsampled steady-state iterations call the
     existing train_step directly.
     """
 
@@ -92,31 +93,34 @@ def _set_adaptive_mode(managers, active):
 
 
 def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config):
-    from .ultraep_adaptive import AdaptiveConfig, AdaptiveController
+    from .ultraep_adaptive import AdaptiveConfig, AdaptiveController, OnlineComparison
 
     controller = state.get('controller')
-    if controller is None:
-        adaptive_config = managers[0].adaptive_config if managers else AdaptiveConfig(
-            samples=getattr(config, 'moe_ultraep_adaptive_samples', 3),
-            max_samples=getattr(config, 'moe_ultraep_adaptive_max_samples', 5),
-            min_speedup=getattr(config, 'moe_ultraep_adaptive_min_speedup', 0.01),
-            max_calibration_steps=getattr(config, 'moe_ultraep_adaptive_max_calibration_steps', 48),
-        )
+    workload = _adaptive_workload()
+    if controller is None or workload != state['workload']:
+        if controller is not None:
+            _set_adaptive_mode(managers, False)
+        state.clear()
+        state['workload'] = workload
+        adaptive_config = managers[0].adaptive_config if managers else AdaptiveConfig.from_args(config)
         controller = AdaptiveController(adaptive_config)
         state['controller'] = controller
         for manager in managers:
             if manager.adaptive_config != controller.config:
                 raise RuntimeError('All UltraEP Managers must use the same adaptive configuration')
             manager.adaptive_controller = controller
-    if controller.complete:
-        return train_step_func(*args, **kwargs)
+    online = state.get('online')
+    if online is not None:
+        state['monitor_steps'] += 1
+        if not online.probing and state['monitor_steps'] % controller.config.check_interval:
+            return train_step_func(*args, **kwargs)
 
-    needs_timing = controller.needs_timing or (
+    needs_timing = online.probing if online is not None else controller.needs_timing or (
         controller.active and any(
             manager.autotune_collecting and manager.autotune_needs_iteration_time for manager in managers
         )
     )
-    workload = _adaptive_workload()
+    sample_load = online is not None or controller.needs_timing
     forward_backward_runs = 0
     step_args, step_kwargs = list(args), dict(kwargs)
     forward_backward = kwargs.get('forward_backward_func', args[6] if len(args) > 6 else None)
@@ -131,27 +135,44 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
             step_kwargs['forward_backward_func'] = counted_forward_backward
         else:
             step_args[6] = counted_forward_backward
-    if needs_timing:
-        torch.cuda.synchronize()
-        started_at = time.perf_counter()
-    result = train_step_func(*step_args, **step_kwargs)
-    elapsed_ms = None
-    if needs_timing:
-        torch.cuda.synchronize()
-        elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+    with ExitStack() as hooks:
+        packets = [(manager, manager.observe_logical_load(hooks)) for manager in managers] if sample_load else []
+        if needs_timing:
+            torch.cuda.synchronize()
+            started_at = time.perf_counter()
+        result = train_step_func(*step_args, **step_kwargs)
+        elapsed_ms = None
+        if needs_timing:
+            torch.cuda.synchronize()
+            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
 
     # train_step's stable return prefix is loss, skipped_iter, checkpoint,
     # should_exit. All workers must accept/reject the same observation, even
     # when just one data-parallel replica skipped its optimizer update.
-    invalid = bool(result[1] or result[3] or forward_backward_runs > 1)
+    invalid = bool(result[1] or result[3] or (forward_backward is not None and forward_backward_runs != 1))
     invalid = invalid or (elapsed_ms is not None and (not math.isfinite(elapsed_ms) or elapsed_ms <= 0))
     stats = torch.tensor(
-        [elapsed_ms if elapsed_ms is not None and math.isfinite(elapsed_ms) else 0.0, float(invalid)],
+        [elapsed_ms if elapsed_ms is not None and math.isfinite(elapsed_ms) else 0.0, float(invalid), 0.0, 0.0],
         dtype=torch.float64, device='cuda',
     )
+    if packets:
+        ratios = torch.stack([manager.logical_load_ratio(packet) for manager, packet in packets])
+        stats[2] = ratios.max()
+        stats[3] = (ratios <= 0).any()
     torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.MAX)
-    valid = not bool(stats[1].item())
-    global_elapsed_ms = float(stats[0].item()) if elapsed_ms is not None else None
+    max_elapsed, invalid_step, ratio, invalid_load = stats.tolist()
+    valid = not invalid_step
+    global_elapsed_ms = max_elapsed if elapsed_ms is not None else None
+    load_valid = valid and ratio > 0 and not invalid_load
+    if online is not None:
+        event = online.observe(ratio, global_elapsed_ms, load_valid)
+        _set_adaptive_mode(managers, online.active)
+        controller.active = online.active
+        if event and torch.distributed.get_rank() == 0:
+            print(f'UltraEP adaptive: {event}, enabled={online.active}, load_ratio={ratio:.3f}', flush=True)
+        return result
+    if load_valid:
+        state['anchor'] = ratio
     if controller.active:
         if not needs_timing and any(manager.autotune_collecting for manager in managers):
             torch.cuda.synchronize()
@@ -172,6 +193,9 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
         global_elapsed_ms, valid=valid, tuning=bool(collecting.item()), workload=workload,
     )
     _set_adaptive_mode(managers, controller.active)
+    if controller.complete:
+        state['online'] = OnlineComparison(controller.active, state.get('anchor'), controller.config.min_speedup)
+        state['monitor_steps'] = 0
     if torch.distributed.get_rank() == 0 and previous_phase != controller.phase:
         print(f'UltraEP adaptive: phase={controller.phase}, local_step={controller.steps}', flush=True)
         if controller.complete:

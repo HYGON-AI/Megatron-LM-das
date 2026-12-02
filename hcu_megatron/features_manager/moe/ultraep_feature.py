@@ -76,6 +76,8 @@ class UltraEPFeature(AbstractFeature):
         group.add_argument('--moe-ultraep-adaptive', action='store_true',
                            help=('Compare complete training steps with UltraEP on/off; '
                                  'ignored when UltraEP is disabled.'))
+        group.add_argument('--moe-ultraep-adaptive-check-interval', type=int, default=4,
+                           help='Check logical router load every N complete training iterations.')
         group.add_argument('--moe-ultraep-adaptive-samples', type=int, default=3,
                            help='Odd number of valid timed steps per mode (>= 3).')
         group.add_argument('--moe-ultraep-adaptive-max-samples', type=int, default=5,
@@ -123,12 +125,7 @@ class UltraEPFeature(AbstractFeature):
         if adaptive_enabled:
             from hcu_megatron.training.ultraep_adaptive import AdaptiveConfig
 
-            AdaptiveConfig(
-                samples=getattr(args, 'moe_ultraep_adaptive_samples', 3),
-                max_samples=getattr(args, 'moe_ultraep_adaptive_max_samples', 5),
-                min_speedup=getattr(args, 'moe_ultraep_adaptive_min_speedup', 0.01),
-                max_calibration_steps=getattr(args, 'moe_ultraep_adaptive_max_calibration_steps', 48),
-            )
+            AdaptiveConfig.from_args(args)
             assert not getattr(args, 'overlap_moe_expert_parallel_comm', False), (
                 'UltraEP adaptive currently requires EP overlap to be disabled.'
             )
