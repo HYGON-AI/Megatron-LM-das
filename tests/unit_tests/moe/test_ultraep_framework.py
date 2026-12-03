@@ -830,12 +830,12 @@ class TestUltraEPAdaptivePolicy:
         return controller
 
     @pytest.mark.parametrize('baseline,ultraep,enabled,pairs,steps', [
-        ([1000, 1500, 2000], [800, 1200, 1600], True, 3, 11),
-        ([100] * 3, [100] * 3, False, 3, 11),
-        ([100] * 3, [105] * 3, False, 3, 11),
-        ([100] * 3, [99.5] * 3, False, 3, 11),
-        ([100] * 5, [90, 110, 95, 120, 99], True, 5, 17),
-        ([100, 100, 300, 100, 100], [101] * 5, False, 5, 17),
+        ([1000, 1500, 2000], [800, 1200, 1600], True, 3, 13),
+        ([100] * 3, [100] * 3, False, 3, 13),
+        ([100] * 3, [105] * 3, False, 3, 13),
+        ([100] * 3, [99.5] * 3, False, 3, 13),
+        ([100] * 5, [90, 110, 95, 120, 99], True, 5, 19),
+        ([100, 100, 300, 100, 100], [101] * 5, False, 5, 19),
     ], ids=['noisy-gain', 'tie', 'slower', 'below-threshold', 'supplemented-gain', 'baseline-outlier'])
     def test_median_selection(self, baseline, ultraep, enabled, pairs, steps):
         controller = self._run(baseline, ultraep)
@@ -843,14 +843,15 @@ class TestUltraEPAdaptivePolicy:
         assert controller.result['samples'] == {'baseline': pairs, 'ultraep': pairs}
         assert controller.result['paired_samples'] == pairs
 
-    @pytest.mark.parametrize('ultraep,invalid_step,steps', [
-        ([90] * 3, None, 41),
-        ([90, 110, 95, 120, 99], None, 47),
-        ([90, 110, 95, 120, 99], 32, 48),
+    @pytest.mark.parametrize('tune_end,ultraep,invalid_step,steps', [
+        (8, [90] * 3, None, 18),
+        (31, [90] * 3, None, 41),
+        (31, [90, 110, 95, 120, 99], None, 47),
+        (31, [90, 110, 95, 120, 99], 32, 48),
     ])
-    def test_full_tuning_leaves_room_for_selection(self, ultraep, invalid_step, steps):
+    def test_full_tuning_leaves_room_for_selection(self, tune_end, ultraep, invalid_step, steps):
         controller = self._run(
-            [100] * len(ultraep), ultraep, tune_end=31, invalid_step=invalid_step,
+            [100] * len(ultraep), ultraep, tune_end=tune_end, invalid_step=invalid_step,
         )
         assert controller.active and controller.steps == steps
 
@@ -859,7 +860,7 @@ class TestUltraEPAdaptivePolicy:
         ([99.5, 98, 99.7, 1], False, 99.5),
     ])
     def test_budget_uses_only_completed_pairs(self, ultraep, enabled, median_ultraep):
-        controller = self._run([100] * 3, ultraep, budget=12)
+        controller = self._run([100] * 3, ultraep, budget=14)
         assert controller.active is enabled
         assert controller.result['samples'] == {'baseline': 3, 'ultraep': 4}
         assert controller.result['paired_samples'] == 3
@@ -867,8 +868,9 @@ class TestUltraEPAdaptivePolicy:
 
     def test_tuning_and_settling_steps_are_not_scored(self):
         controller = AdaptiveController(AdaptiveConfig())
-        controller.step_end(None, tuning=True)
-        controller.step_end(None, tuning=True)
+        for active in (True, True, False, False):
+            assert controller.active is active
+            controller.step_end(None, tuning=True)
         assert controller.phase == 'tune' and controller.active
         controller.step_end(9999, tuning=True)
         controller.step_end(9999, tuning=False)
@@ -879,12 +881,12 @@ class TestUltraEPAdaptivePolicy:
 
     @pytest.mark.parametrize('failure', ['invalid-step', 'stalled-tuner', 'workload-change'])
     def test_calibration_guards(self, failure):
-        controller = AdaptiveController(AdaptiveConfig(max_calibration_steps=12))
+        controller = AdaptiveController(AdaptiveConfig(max_calibration_steps=14))
         if failure == 'workload-change':
             controller.step_end(None, workload=(4096, 1, 4))
             controller.step_end(None, workload=(4096, 1, 8))
         else:
-            for _ in range(12):
+            for _ in range(14):
                 controller.step_end(None, valid=failure != 'invalid-step', tuning=True)
         assert controller.complete and not controller.active
         assert controller.result['reason'] == (

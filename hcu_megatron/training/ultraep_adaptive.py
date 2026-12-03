@@ -38,12 +38,12 @@ class AdaptiveConfig:
             raise ValueError("adaptive max samples must be odd and >= samples")
         if not math.isfinite(self.min_speedup) or not 0 <= self.min_speedup < 1:
             raise ValueError("adaptive min speedup must be finite and in [0, 1)")
-        if self.max_calibration_steps < 2 * self.samples + 6:
-            raise ValueError("adaptive calibration budget must be >= 2 * samples + 6")
+        if self.max_calibration_steps < 2 * self.samples + 8:
+            raise ValueError("adaptive calibration budget must be >= 2 * samples + 8")
 
 
 class AdaptiveController:
-    """Warm up baseline, finish optional tuning, then alternate fixed modes.
+    """Warm up UltraEP and baseline, finish optional tuning, then compare modes.
 
     Each mode change gets one unscored settling step. A/B pairs reverse order
     on successive rounds. Consistent paired wins allow early selection;
@@ -53,8 +53,8 @@ class AdaptiveController:
 
     def __init__(self, config: AdaptiveConfig):
         self.config = config
-        self.phase = "warmup"
-        self.active = False
+        self.phase = "ultraep_warmup"
+        self.active = True
         self.steps = 0
         self._warmups = 2
         self._settling = 0
@@ -134,7 +134,13 @@ class AdaptiveController:
                 return
             self._workload = workload
         if valid:
-            if self.phase == "warmup":
+            if self.phase == "ultraep_warmup":
+                self._warmups -= 1
+                if self._warmups == 0:
+                    self.phase = "warmup"
+                    self.active = False
+                    self._warmups = 2
+            elif self.phase == "warmup":
                 self._warmups -= 1
                 if self._warmups == 0:
                     self.phase = "tune" if tuning else "compare"

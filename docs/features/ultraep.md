@@ -125,7 +125,7 @@ ULTRA_EP_GRAD_REDUCE_NUM_SMS
 --moe-ultraep-adaptive
 ```
 
-功能默认关闭。开启后先预热 baseline，再交替比较 baseline 与 UltraEP 的完整
+功能默认关闭。开启后先用 UltraEP 和 baseline 各预热两步，再交替比较 baseline 与 UltraEP 的完整
 `train_step` 耗时，选出初始模式。训练继续后，Megatron 定期观察 EPLB 重排前的逻辑路由负载。可与 `--moe-ultraep-autotune` 联用：
 先调优通信参数，再进行比较；未开启 autotune 时使用默认或手动指定的通信参数。
 
@@ -140,7 +140,7 @@ ULTRA_EP_GRAD_REDUCE_NUM_SMS
 - 各 rank 完整步耗时先取 MAX，再按样本中位数计算收益。默认收益达到 1% 且
   3 组配对均胜出时提前启用；结果有分歧时补到最多 5 组，最终按中位收益决定。
 - 无效步不计入评分但消耗预算。预算耗尽时只使用完整配对；样本不足或收益
-  未达门槛则选择 baseline，序列长度或微批配置变化时从 baseline 重新校准。
+  未达门槛则选择 baseline，序列长度或微批配置变化时重新预热、校准。
 - 支持 TP/PP，要求 CP1/ETP1、无 bias 的 BF16 TE SwiGLU grouped experts、alltoall，
   要求开启梯度累积融合。不支持 EP overlap、CUDA graph、重计算、延迟 wgrad、
   shared-expert overlap、latent MoE、MTP 和 TE op fuser。

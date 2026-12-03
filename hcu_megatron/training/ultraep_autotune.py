@@ -95,11 +95,10 @@ def _set_adaptive_mode(managers, active):
 def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config):
     from .ultraep_adaptive import AdaptiveConfig, AdaptiveController, OnlineComparison
 
+    step = state.get('step', 0) + 1
     controller = state.get('controller')
     workload = _adaptive_workload()
     if controller is None or workload != state['workload']:
-        if controller is not None:
-            _set_adaptive_mode(managers, False)
         state.clear()
         state['workload'] = workload
         adaptive_config = managers[0].adaptive_config if managers else AdaptiveConfig.from_args(config)
@@ -109,18 +108,16 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
             if manager.adaptive_config != controller.config:
                 raise RuntimeError('All UltraEP Managers must use the same adaptive configuration')
             manager.adaptive_controller = controller
+        _set_adaptive_mode(managers, controller.active)
+    state['step'] = step
     online = state.get('online')
     if online is not None:
-        state['monitor_steps'] += 1
-        if not online.probing and state['monitor_steps'] % controller.config.check_interval:
+        if not online.probing and step % controller.config.check_interval:
             return train_step_func(*args, **kwargs)
 
-    needs_timing = online.probing if online is not None else controller.needs_timing or (
-        controller.active and any(
-            manager.autotune_collecting and manager.autotune_needs_iteration_time for manager in managers
-        )
-    )
-    sample_load = online is not None or controller.needs_timing
+    # The joint selector measures every initial calibration and probe step.
+    # Only the compare phase scores pairs; warmup and settling are excluded.
+    needs_timing = online is None or online.probing
     forward_backward_runs = 0
     step_args, step_kwargs = list(args), dict(kwargs)
     forward_backward = kwargs.get('forward_backward_func', args[6] if len(args) > 6 else None)
@@ -136,7 +133,7 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
         else:
             step_args[6] = counted_forward_backward
     with ExitStack() as hooks:
-        packets = [(manager, manager.observe_logical_load(hooks)) for manager in managers] if sample_load else []
+        packets = [(manager, manager.observe_logical_load(hooks)) for manager in managers]
         if needs_timing:
             torch.cuda.synchronize()
             started_at = time.perf_counter()
@@ -152,7 +149,8 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
     invalid = bool(result[1] or result[3] or (forward_backward is not None and forward_backward_runs != 1))
     invalid = invalid or (elapsed_ms is not None and (not math.isfinite(elapsed_ms) or elapsed_ms <= 0))
     stats = torch.tensor(
-        [elapsed_ms if elapsed_ms is not None and math.isfinite(elapsed_ms) else 0.0, float(invalid), 0.0, 0.0],
+        [elapsed_ms if elapsed_ms is not None and math.isfinite(elapsed_ms) else 0.0, float(invalid), 0.0, 0.0,
+         float(online is None and any(m.autotune_collecting for m in managers))],
         dtype=torch.float64, device='cuda',
     )
     if packets:
@@ -160,10 +158,10 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
         stats[2] = ratios.max()
         stats[3] = (ratios <= 0).any()
     torch.distributed.all_reduce(stats, op=torch.distributed.ReduceOp.MAX)
-    max_elapsed, invalid_step, ratio, invalid_load = stats.tolist()
-    valid = not invalid_step
+    max_elapsed, invalid_step, ratio, invalid_load, collecting = stats.tolist()
+    valid = not (invalid_step or invalid_load)
     global_elapsed_ms = max_elapsed if elapsed_ms is not None else None
-    load_valid = valid and ratio > 0 and not invalid_load
+    load_valid = valid and ratio > 0
     if online is not None:
         event = online.observe(ratio, global_elapsed_ms, load_valid)
         _set_adaptive_mode(managers, online.active)
@@ -171,31 +169,20 @@ def _adaptive_train_step(train_step_func, managers, args, kwargs, state, config)
         if event and torch.distributed.get_rank() == 0:
             print(f'UltraEP adaptive: {event}, enabled={online.active}, load_ratio={ratio:.3f}', flush=True)
         return result
-    if load_valid:
-        state['anchor'] = ratio
-    if controller.active:
-        if not needs_timing and any(manager.autotune_collecting for manager in managers):
-            torch.cuda.synchronize()
+    # Sample tuner status before its callback, as in the joint training path.
+    if controller.phase == 'tune':
         for manager in managers:
             if valid:
-                manager.autotune_iteration_end(elapsed_ms)
+                manager.autotune_iteration_end(global_elapsed_ms)
             else:
                 manager.discard_autotune_measurements()
-    # A world-wide status makes the policy safe if independent EP groups
-    # finish their runtime tuning on different iterations.
-    collecting = torch.tensor(
-        [int(any(manager.autotune_collecting for manager in managers))],
-        dtype=torch.int32, device='cuda',
-    )
-    torch.distributed.all_reduce(collecting, op=torch.distributed.ReduceOp.MAX)
     previous_phase = controller.phase
     controller.step_end(
-        global_elapsed_ms, valid=valid, tuning=bool(collecting.item()), workload=workload,
+        global_elapsed_ms, valid=valid, tuning=bool(collecting), workload=workload,
     )
     _set_adaptive_mode(managers, controller.active)
     if controller.complete:
-        state['online'] = OnlineComparison(controller.active, state.get('anchor'), controller.config.min_speedup)
-        state['monitor_steps'] = 0
+        state['online'] = OnlineComparison(controller.active, ratio if load_valid else None, controller.config.min_speedup)
     if torch.distributed.get_rank() == 0 and previous_phase != controller.phase:
         print(f'UltraEP adaptive: phase={controller.phase}, local_step={controller.steps}', flush=True)
         if controller.complete:

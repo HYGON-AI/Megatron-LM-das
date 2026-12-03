@@ -158,6 +158,7 @@ MOE_ARGS=(
     --moe-num-redundant-experts-per-rank 2
     --moe-ultraep-autotune
     --moe-ultraep-adaptive
+    --moe-ultraep-adaptive-check-interval 4
 )
 
 MODEL_PARALLEL_ARGS=(
