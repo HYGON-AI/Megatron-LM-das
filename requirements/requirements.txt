@@ -1,5 +1,5 @@
 trl
-transformers==5.16.1
+transformers
 packaging
 six
 regex
@@ -25,13 +25,17 @@ psutil
 setuptools==80.8.0
 setuptools-scm==9.2.2
 modelscope==1.40.1
-wandb
+wandb==0.31.2
 openai
 uvicorn
 pytest-mock
-megatron-energon
+megatron-energon==7.4.1
 emerging-optimizers
 nemo_run==0.4.0
+catalogue==2.0.10
 torchx
 diffusers
 qwen_vl_utils
+torchdata
+qwen_omni_utils
+audioread

@@ -1,0 +1,163 @@
+# HCU (HIP) fused mHC kernel backend for Megatron-LM.
+#
+# Adds a fused_mhc dispatch branch ahead of the triton/cuTile backends, gated
+# on _backend_uses_hip(backend) so an explicit native/triton/cutile request is
+# still honored. The bridge copy tests is_hip_available() alone, which ignores
+# the backend argument and breaks mhc_fused_backend selection.
+# (Gating differs from the bridge copy; see HCU_PATCH_DELTA.md.)
+#
+# Rebased from Megatron-bridge-das examples_hcu/commom_patch/megatron_hip_mhc.patch
+# (authored against submodule pin ba495158226981dec4c5d79d8b7f02c3b981fdc7).
+# Base commit: 14bce645981cac4303263a9d92d1ac9987185556
+# Paths are repo-relative, so a plain `git apply` works in a Megatron-LM checkout.
+#
+diff --git a/megatron/core/fusions/fused_mhc_kernels.py b/megatron/core/fusions/fused_mhc_kernels.py
+index b288190a4..716430037 100644
+--- a/megatron/core/fusions/fused_mhc_kernels.py
++++ b/megatron/core/fusions/fused_mhc_kernels.py
+@@ -84,6 +84,23 @@ except ImportError:
+     pass
+ 
+ 
++# ---------------------------------------------------------------------------
++# Check HIP (fused_mhc) availability
++# ---------------------------------------------------------------------------
++_HIP_AVAILABLE = False
++try:
++    from fused_mhc import (
++        FusedSinkhorn as HipFusedSinkhorn,
++        FusedHAggregate as HipFusedHAggregate,
++        FusedHPostBDA as HipFusedHPostBDA,
++        FusedProjRmsComputeH as HipFusedProjRmsComputeH,
++    )
++
++    _HIP_AVAILABLE = True
++except ImportError:
++    pass
++
++
+ def is_cutile_available() -> bool:
+     """Return True if cuTile fused kernels are enabled."""
+     return _CUTILE_AVAILABLE and _cutile_supports_current_device()
+@@ -148,6 +165,11 @@ def is_triton_available() -> bool:
+     return _TRITON_AVAILABLE
+ 
+ 
++def is_hip_available() -> bool:
++    """Return True if the HIP fused mHC kernels are enabled."""
++    return _HIP_AVAILABLE
++
++
+ def _validate_mhc_backend(backend: MHCBackend) -> None:
+     """Validate an explicit mHC backend policy before dispatch."""
+     if backend not in _VALID_MHC_BACKENDS:
+@@ -172,6 +194,18 @@ def _backend_uses_cutile(backend: MHCBackend) -> bool:
+     return backend in ("auto", "cutile") and is_cutile_available()
+ 
+ 
++def _backend_uses_hip(backend: MHCBackend) -> bool:
++    """Whether the HCU (``fused_mhc``) kernels serve this backend policy.
++
++    On HCU the HIP kernels are the fused implementation, so they take priority
++    under ``"auto"``. An explicit ``"native"``, ``"triton"`` or ``"cutile"``
++    request is still honored: a config or test that pins a backend must get
++    that backend, otherwise ``mhc_fused_backend`` cannot select anything and
++    there is no way back to the native path for a numerical comparison.
++    """
++    return backend == "auto" and is_hip_available()
++
++
+ # ============================================================================
+ # Triton implementations (only defined when triton is available)
+ # ============================================================================
+@@ -2954,6 +2988,8 @@ def fused_sinkhorn(
+     """Project logits according to the configured backend policy."""
+     _validate_mhc_backend(backend)
+     triton_sinkhorn = _get_triton_sinkhorn(backend)
++    if _backend_uses_hip(backend):
++        return HipFusedSinkhorn.apply(input_logits, num_iterations, eps)
+     if triton_sinkhorn is not None:
+         return triton_sinkhorn(input_logits, num_iterations, eps)
+     if _backend_uses_cutile(backend):
+@@ -2964,6 +3000,8 @@ def fused_sinkhorn(
+ def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto") -> Tensor:
+     """Aggregate n streams into one according to the configured backend policy."""
+     _validate_mhc_backend(backend)
++    if _backend_uses_hip(backend):
++        return HipFusedHAggregate.apply(x, h_pre)
+     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
+         return FusedHAggregate.apply(x, h_pre, backend)
+     return native_h_aggregate(x, h_pre)
+@@ -2980,6 +3018,8 @@ def fused_h_post_bda(
+ ) -> Tensor:
+     """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy."""
+     _validate_mhc_backend(backend)
++    if _backend_uses_hip(backend):
++        return HipFusedHPostBDA.apply(h_res, original_residual, h_post, x, bias)
+     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
+         return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend)
+     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
+@@ -3000,6 +3040,10 @@ def fused_proj_rms_compute_h(
+ ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+     """Compute projection, RMS norm, and H outputs using the backend policy."""
+     _validate_mhc_backend(backend)
++    if _backend_uses_hip(backend):
++        return HipFusedProjRmsComputeH.apply(
++            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
++        )
+     if _backend_uses_cutile(backend):
+         return CutileProjRmsComputeH.apply(
+             x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+diff --git a/tests/unit_tests/fusions/test_fused_mhc_kernels.py b/tests/unit_tests/fusions/test_fused_mhc_kernels.py
+--- a/tests/unit_tests/fusions/test_fused_mhc_kernels.py
++++ b/tests/unit_tests/fusions/test_fused_mhc_kernels.py
+@@ -1670,6 +1670,12 @@ class TestExplicitBackendDispatch:
+     def test_h_aggregate_auto_mixes_triton_forward_and_cutile_backward(self, monkeypatch):
+         from megatron.core.fusions import fused_mhc_kernels as fused_mod
+ 
++        if fused_mod.is_hip_available():
++            pytest.skip(
++                "HCU HIP kernels take priority under the 'auto' policy; this case asserts "
++                "the Triton-forward/cuTile-backward NVIDIA chain"
++            )
++
+         seen = []
+ 
+         def get_triton_forward(backend):
+diff --git a/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py b/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py
+--- a/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py
++++ b/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py
+@@ -411,14 +411,30 @@ def test_mhc_schedule_matches_pp1(
+     mtp,
+     overlap,
+     recompute,
+-    monkeypatch,
++    request,
+ ):
+     if cp_size == 1:
+         # FP32 schedule parity needs IEEE PyTorch GEMMs on both sides, independent
+         # of TF32 kernel selection for the different PP partitions. TE's own FP32
+         # GEMMs use TF32 compute regardless of these flags.
+-        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+-        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
++        #
++        # Pinned directly instead of through monkeypatch. allow_tf32 on these
++        # backends is a C++ descriptor that keeps its value outside the instance
++        # dict; monkeypatch records the old value as NOTSET for it and then fails
++        # in delattr during teardown ("'cuBLASModule' object has no attribute
++        # 'allow_tf32'"). Save and restore the real value ourselves instead.
++        for tf32_module in (torch.backends.cuda.matmul, torch.backends.cudnn):
++            try:
++                tf32_previous = (True, tf32_module.allow_tf32)
++            except (AttributeError, RuntimeError):
++                tf32_previous = (False, None)
++            setattr(tf32_module, "allow_tf32", False)
++            if tf32_previous[0]:
++                request.addfinalizer(
++                    lambda module=tf32_module, value=tf32_previous[1]: setattr(
++                        module, "allow_tf32", value
++                    )
++                )
+     if Utils.world_size % (2 * tp_size * cp_size) != 0:
+         pytest.skip("Requires a world size divisible by 2 * TP * CP")
+     kwargs = dict(

@@ -17,6 +17,9 @@ on:
           - pretrain
           - sft
           - qwen3.5-text-9b
+          - kda
+          - dsa
+          - mhc
 
 concurrency:
   group: nightly-${{ github.repository }}
@@ -35,6 +38,8 @@ env:
   DAS_HCU_MEGATRON_WHEEL: ${{ vars.DAS_HCU_MEGATRON_WHEEL }}
   DAS_MEGATRON_BRIDGE_REPO: https://github.com/HYGON-AI/Megatron-bridge-das.git
   DAS_MEGATRON_BRIDGE_REF: main
+  DAS_MEGATRON_LM_REPO: https://github.com/NVIDIA/Megatron-LM.git
+  DAS_MEGATRON_LM_REF: 14bce645981cac4303263a9d92d1ac9987185556
   DAS_HCU_CI_TMP_ROOT: /tmp/das-hcu-ci
   HF_HUB_OFFLINE: "1"
   TRANSFORMERS_OFFLINE: "1"
@@ -50,6 +55,9 @@ jobs:
       run_pretrain: ${{ steps.select.outputs.run_pretrain }}
       run_sft: ${{ steps.select.outputs.run_sft }}
       run_qwen35: ${{ steps.select.outputs.run_qwen35 }}
+      run_kda: ${{ steps.select.outputs.run_kda }}
+      run_dsa: ${{ steps.select.outputs.run_dsa }}
+      run_mhc: ${{ steps.select.outputs.run_mhc }}
     steps:
       - name: Select cases
         id: select
@@ -64,6 +72,9 @@ jobs:
               run_pretrain=true
               run_sft=true
               run_qwen35=true
+              run_kda=true
+              run_dsa=true
+              run_mhc=true
               ;;
             pretrain)
               run_pretrain=true
@@ -80,16 +91,35 @@ jobs:
               run_sft=false
               run_qwen35=true
               ;;
+            kda)
+              run_kda=true
+              ;;
+            dsa)
+              run_dsa=true
+              ;;
+            mhc)
+              run_mhc=true
+              ;;
             *)
               echo "ERROR: unsupported nightly case: ${SELECTED_CASE}" >&2
               exit 1
               ;;
           esac
 
+          # The unit cases are opt-in: only their own branch (or `all`) sets
+          # them. `${var:-false}` keeps `set -u` happy on the branches above
+          # that never mention them.
+          run_kda="${run_kda:-false}"
+          run_dsa="${run_dsa:-false}"
+          run_mhc="${run_mhc:-false}"
+
           echo "selected=${SELECTED_CASE}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_pretrain=${run_pretrain}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_sft=${run_sft}" | tee -a "${GITHUB_OUTPUT}"
           echo "run_qwen35=${run_qwen35}" | tee -a "${GITHUB_OUTPUT}"
+          echo "run_kda=${run_kda}" | tee -a "${GITHUB_OUTPUT}"
+          echo "run_dsa=${run_dsa}" | tee -a "${GITHUB_OUTPUT}"
+          echo "run_mhc=${run_mhc}" | tee -a "${GITHUB_OUTPUT}"
 
       - name: Validate nightly configuration
         shell: bash
@@ -103,6 +133,9 @@ jobs:
           RUN_PRETRAIN: ${{ steps.select.outputs.run_pretrain }}
           RUN_SFT: ${{ steps.select.outputs.run_sft }}
           RUN_QWEN35: ${{ steps.select.outputs.run_qwen35 }}
+          RUN_KDA: ${{ steps.select.outputs.run_kda }}
+          RUN_DSA: ${{ steps.select.outputs.run_dsa }}
+          RUN_MHC: ${{ steps.select.outputs.run_mhc }}
         run: |
           set -euo pipefail
 
@@ -141,6 +174,16 @@ jobs:
             esac
           fi
 
+          # The unit cases need no asset paths, but they do need a reproducible
+          # tree: a branch or tag would let the checked-in HIP patches drift away
+          # from the commit they were rebased onto.
+          if [[ "${RUN_KDA}" == "true" || "${RUN_DSA}" == "true" || "${RUN_MHC}" == "true" ]]; then
+            [[ "${DAS_MEGATRON_LM_REF}" =~ ^[0-9a-f]{40}$ ]] || {
+              echo "ERROR: DAS_MEGATRON_LM_REF must be a full 40-character commit SHA for the unit cases" >&2
+              exit 1
+            }
+          fi
+
   pretrain:
     name: Qwen3-8B pretrain (10 steps)
     needs:
@@ -174,14 +217,26 @@ jobs:
           submodules: false
           clean: true
 
-      - name: Install requirements
+      - name: Check environment
         shell: bash
-        run: python3 -m pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r requirements/requirements.txt
+        run: bash tests/bw1100/ci/check_environment.sh
 
       - name: Run Qwen3-8B pretrain example
-        uses: ./.github/actions/run-test
-        with:
-          test_script: tests/bw1100/nightly/run_qwen3.sh
+        shell: bash
+        env:
+          TEST_SCRIPT: tests/bw1100/nightly/run_qwen3.sh
+        run: |
+          set -euo pipefail
+          export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
+          mkdir -p "${DAS_HCU_CI_LOG_DIR}"
+          source tests/bw1100/ci/prepare_workspace.sh
+          bash "${TEST_SCRIPT}" 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: bash tests/bw1100/ci/cleanup.sh || true
 
   sft:
     name: Qwen3-8B SFT (10 steps)
@@ -223,14 +278,26 @@ jobs:
           submodules: false
           clean: true
 
-      - name: Install requirements
+      - name: Check environment
         shell: bash
-        run: python3 -m pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r requirements/requirements.txt
+        run: bash tests/bw1100/ci/check_environment.sh
 
       - name: Run Qwen3-8B SFT example
-        uses: ./.github/actions/run-test
-        with:
-          test_script: tests/bw1100/nightly/run_qwen3.sh
+        shell: bash
+        env:
+          TEST_SCRIPT: tests/bw1100/nightly/run_qwen3.sh
+        run: |
+          set -euo pipefail
+          export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
+          mkdir -p "${DAS_HCU_CI_LOG_DIR}"
+          source tests/bw1100/ci/prepare_workspace.sh
+          bash "${TEST_SCRIPT}" 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: bash tests/bw1100/ci/cleanup.sh || true
 
   qwen35_text_9b:
     name: Qwen3.5-9B text pretrain (bridge)
@@ -251,6 +318,7 @@ jobs:
     env:
       BRIDGE_ROOT: ${{ github.workspace }}/3rdparty/Megatron-bridge-das
       BRIDGE_RECIPE: qwen35_text_9b_pretrain_8gpu_bw1100_bf16_config
+      TRAIN_ITERS: "10"
       LOCAL_HF_PATH: ${{ vars.DAS_QWEN35_9B_MODEL_PATH }}
     steps:
       - name: Checkout repository
@@ -288,13 +356,161 @@ jobs:
           fi
           git -C "${BRIDGE_ROOT}" submodule update --init --recursive --jobs 4
 
-      - name: Install requirements
-        shell: bash
-        run: python3 -m pip install --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r requirements/requirements.txt
-
       - name: Run Qwen3.5-9B bridge pretrain example
         shell: bash
         run: bash tests/bw1100/nightly/run_qwen35_bridge.sh
+
+  # The three unit cases check out their own Megatron-LM (DAS_MEGATRON_LM_REF)
+  # because this repo's 3rdparty pin predates KDA/DSA/mHC, then run the upstream
+  # unit tests from that tree. They share the one 8-card pool, so they are
+  # chained like the training cases.
+  #
+  # None of them source tests/bw1100/ci/prepare_workspace.sh: that script puts
+  # this repo's root on PYTHONPATH, and this repo's tests/ package would shadow
+  # the upstream tests/ package these cases collect from.
+  kda_unit:
+    name: KDA unit tests (pinned Megatron-LM)
+    needs:
+      - plan
+      - qwen35_text_9b
+    # Same rule as the training cases: keep the 8-card cases serialized and
+    # continue after an earlier failure, but not after a cancellation.
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.run_kda == 'true'
+      && needs.qwen35_text_9b.result != 'cancelled'
+    runs-on: hygon-bw1100-8card
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.DAS_HCU_LATEST_IMAGE || 'invalid.local/das-hcu-unconfigured@sha256:0000000000000000000000000000000000000000000000000000000000000000' }}
+    env:
+      FEATURE: kda
+      GPUS_PER_NODE: "8"
+      MEGATRON_LM_ROOT: ${{ github.workspace }}/.megatron-lm-hcu
+      DTK_ENV: /opt/dtk/env.sh
+      DAS_HCU_CI_RUN_ID: nightly-kda-${{ github.run_id }}-${{ github.run_attempt }}
+      DAS_HCU_CI_LOG_DIR: ci-logs/nightly-kda-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          submodules: false
+          clean: true
+
+      # Fail before the Megatron-LM fetch if the pod has no HCU stack.
+      - name: Check environment
+        shell: bash
+        run: bash tests/bw1100/ci/check_environment.sh
+
+      - name: Run KDA unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
+          mkdir -p "${DAS_HCU_CI_LOG_DIR}"
+          bash tests/bw1100/nightly/run_feature_unit_tests.sh 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: bash tests/bw1100/ci/cleanup.sh || true
+
+  dsa_unit:
+    name: DSA unit tests (pinned Megatron-LM + hip_dsa patch)
+    needs:
+      - plan
+      - kda_unit
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.run_dsa == 'true'
+      && needs.kda_unit.result != 'cancelled'
+    runs-on: hygon-bw1100-8card
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.DAS_HCU_LATEST_IMAGE || 'invalid.local/das-hcu-unconfigured@sha256:0000000000000000000000000000000000000000000000000000000000000000' }}
+    env:
+      FEATURE: dsa
+      GPUS_PER_NODE: "8"
+      MEGATRON_LM_ROOT: ${{ github.workspace }}/.megatron-lm-hcu
+      DTK_ENV: /opt/dtk/env.sh
+      DAS_HCU_CI_RUN_ID: nightly-dsa-${{ github.run_id }}-${{ github.run_attempt }}
+      DAS_HCU_CI_LOG_DIR: ci-logs/nightly-dsa-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          submodules: false
+          clean: true
+
+      - name: Check environment
+        shell: bash
+        run: bash tests/bw1100/ci/check_environment.sh
+
+      - name: Run DSA unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
+          mkdir -p "${DAS_HCU_CI_LOG_DIR}"
+          bash tests/bw1100/nightly/run_feature_unit_tests.sh 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: bash tests/bw1100/ci/cleanup.sh || true
+
+  mhc_unit:
+    name: mHC unit tests (pinned Megatron-LM + fused_mhc patch)
+    needs:
+      - plan
+      - dsa_unit
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && needs.plan.outputs.run_mhc == 'true'
+      && needs.dsa_unit.result != 'cancelled'
+    runs-on: hygon-bw1100-8card
+    timeout-minutes: 180
+    container:
+      image: ${{ vars.DAS_HCU_LATEST_IMAGE || 'invalid.local/das-hcu-unconfigured@sha256:0000000000000000000000000000000000000000000000000000000000000000' }}
+    env:
+      FEATURE: mhc
+      GPUS_PER_NODE: "8"
+      MEGATRON_LM_ROOT: ${{ github.workspace }}/.megatron-lm-hcu
+      DTK_ENV: /opt/dtk/env.sh
+      DAS_HCU_CI_RUN_ID: nightly-mhc-${{ github.run_id }}-${{ github.run_attempt }}
+      DAS_HCU_CI_LOG_DIR: ci-logs/nightly-mhc-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          submodules: false
+          clean: true
+
+      - name: Check environment
+        shell: bash
+        run: bash tests/bw1100/ci/check_environment.sh
+
+      - name: Run mHC unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
+          mkdir -p "${DAS_HCU_CI_LOG_DIR}"
+          bash tests/bw1100/nightly/run_feature_unit_tests.sh 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: bash tests/bw1100/ci/cleanup.sh || true
 
   finish:
     name: Finish
@@ -304,6 +520,9 @@ jobs:
       - pretrain
       - sft
       - qwen35_text_9b
+      - kda_unit
+      - dsa_unit
+      - mhc_unit
     runs-on: hygon-cpu
     timeout-minutes: 10
     steps:
@@ -314,10 +533,16 @@ jobs:
           RUN_PRETRAIN: ${{ needs.plan.outputs.run_pretrain }}
           RUN_SFT: ${{ needs.plan.outputs.run_sft }}
           RUN_QWEN35: ${{ needs.plan.outputs.run_qwen35 }}
+          RUN_KDA: ${{ needs.plan.outputs.run_kda }}
+          RUN_DSA: ${{ needs.plan.outputs.run_dsa }}
+          RUN_MHC: ${{ needs.plan.outputs.run_mhc }}
           PLAN_RESULT: ${{ needs.plan.result }}
           PRETRAIN_RESULT: ${{ needs.pretrain.result }}
           SFT_RESULT: ${{ needs.sft.result }}
           QWEN35_RESULT: ${{ needs.qwen35_text_9b.result }}
+          KDA_RESULT: ${{ needs.kda_unit.result }}
+          DSA_RESULT: ${{ needs.dsa_unit.result }}
+          MHC_RESULT: ${{ needs.mhc_unit.result }}
         run: |
           set -euo pipefail
           [[ "${PLAN_RESULT}" == "success" ]]
@@ -340,6 +565,24 @@ jobs:
             [[ "${QWEN35_RESULT}" == "skipped" ]]
           fi
 
+          if [[ "${RUN_KDA}" == "true" ]]; then
+            [[ "${KDA_RESULT}" == "success" ]]
+          else
+            [[ "${KDA_RESULT}" == "skipped" ]]
+          fi
+
+          if [[ "${RUN_DSA}" == "true" ]]; then
+            [[ "${DSA_RESULT}" == "success" ]]
+          else
+            [[ "${DSA_RESULT}" == "skipped" ]]
+          fi
+
+          if [[ "${RUN_MHC}" == "true" ]]; then
+            [[ "${MHC_RESULT}" == "success" ]]
+          else
+            [[ "${MHC_RESULT}" == "skipped" ]]
+          fi
+
           {
             echo "## HCU Nightly"
             echo
@@ -347,4 +590,7 @@ jobs:
             echo "- Qwen3-8B pretrain: ${PRETRAIN_RESULT}"
             echo "- Qwen3-8B SFT: ${SFT_RESULT}"
             echo "- Qwen3.5-9B text pretrain (bridge): ${QWEN35_RESULT}"
+            echo "- KDA unit tests: ${KDA_RESULT}"
+            echo "- DSA unit tests: ${DSA_RESULT}"
+            echo "- mHC unit tests: ${MHC_RESULT}"
           } >> "${GITHUB_STEP_SUMMARY}"
