@@ -56,11 +56,39 @@ echo "backend=mpirun hosts=${HOST} np=8 mode=${TRAINING_MODE} iters=${TRAIN_ITER
 echo "data=${DATA_PATH}"
 echo "cache=${DATA_CACHE_PATH}"
 
+# This pool may expose fewer than the 8 NUMA nodes the shared binding helper
+# assumes, so swap in a no-op for the duration of this test and restore the
+# tracked file on exit. mpirun still exercises the example's default launch
+# path; only the per-rank numactl binding is skipped.
+binding_script="${repo_root}/requirements/launch_with_binding.sh"
+binding_backup="$(mktemp "${TMPDIR:-/tmp}/launch_with_binding.XXXXXX")"
+cp -p -- "${binding_script}" "${binding_backup}"
+restore_binding() {
+    rc=$?
+    trap - EXIT
+    if ! cp -p -- "${binding_backup}" "${binding_script}"; then
+        echo "ERROR: failed to restore ${binding_script}" >&2
+        if (( rc == 0 )); then rc=1; fi
+    fi
+    rm -f -- "${binding_backup}"
+    exit "${rc}"
+}
+trap restore_binding EXIT
+
+cat > "${binding_script}" <<'BINDING_EOF'
+#!/bin/bash
+# CI no-op: this pool may have fewer than 8 NUMA nodes.
+export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+shift
+exec "$@"
+BINDING_EOF
+chmod +x -- "${binding_script}"
+
 # mpirun runs the train script once per rank; each rank picks up its
 # OMPI_COMM_WORLD_* env vars inside the script. --bind-to none keeps MPI off
-# the cores so launch_with_binding.sh can apply the NUMA mapping. The CI copy
-# of the train script lives here so nightly-only args (--data_cache_path) do
-# not touch the shared example.
+# the cores so launch_with_binding.sh can apply the NUMA mapping (the helper
+# is a no-op here). The CI copy of the train script lives here so nightly-only
+# args (--data_cache_path) do not touch the shared example.
 mpirun -np 8 --hostfile "${HOSTFILE}" --allow-run-as-root --bind-to none \
     --mca plm_rsh_no_tree_spawn 1 \
     bash -c "
