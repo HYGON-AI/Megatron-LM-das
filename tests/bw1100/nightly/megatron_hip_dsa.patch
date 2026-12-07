@@ -1,0 +1,254 @@
+# HCU (HIP) DSA kernel backend for Megatron-LM.
+#
+# Source: redirects the cudnn-frontend DSA namespace and the flash_mla sparse
+# forward to the hip_dsa package.
+# Tests:  redirects the DSA parity tests' own `from cudnn import DSA` probe to
+#         hip_dsa. Without this the cudnn-backend parametrizations skip on HCU
+#         and the patched kernels above are never executed.
+#         (Added for Megatron-LM-das; not present in the bridge copy.)
+# Tests:  removes all SM90+ capability gates. HCU CI tests functionality only.
+#         (Added for Megatron-LM-das; not present in the bridge copy.)
+#
+# Rebased from Megatron-bridge-das examples_hcu/commom_patch/megatron_hip_dsa.patch
+# (authored against submodule pin ba495158226981dec4c5d79d8b7f02c3b981fdc7).
+# Base commit: 14bce645981cac4303263a9d92d1ac9987185556
+# Paths are repo-relative, so a plain `git apply` works in a Megatron-LM checkout.
+#
+diff --git a/megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py b/megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py
+index 2d35b55e9..208e78afd 100644
+--- a/megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py
++++ b/megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py
+@@ -130,19 +130,26 @@ def _csa_fwd_flash_mla(
+             attn_sink = attn_sink_padded
+ 
+     with torch.cuda.nvtx.range("flash_mla_sparse_fwd"):
+-        res = _flash_mla_sparse_fwd(
+-            q,
+-            kv_3d,
+-            indices,
+-            softmax_scale,
+-            d_v=d_v,
++        from hip_dsa import sparse_attn_forward, sparse_attn_fwd_indexer
++
++        dsa_sparse_fwd = sparse_attn_fwd_indexer if indexer_topk > 0 else sparse_attn_forward
++        kwargs = dict(
++            q=q,
++            kv=kv_3d,
+             attn_sink=attn_sink,
++            topk_idxs=topk_idxs,
++            softmax_scale=softmax_scale,
+             topk_length=topk_length,
+-            indexer_topk=indexer_topk,
+         )
++        if indexer_topk > 0:
++            kwargs["indexer_topk"] = indexer_topk
++        res = dsa_sparse_fwd(**kwargs)
++
+         if indexer_topk > 0:
+             out, _max_logits, lse, lse_indexer = res
+         else:
++            if len(res) == 2:
++                res = (res[0], None, res[1])
+             out, _max_logits, lse = res
+             lse_indexer = None
+ 
+@@ -163,16 +170,19 @@ def _csa_fwd_flash_mla(
+ 
+ 
+ def _ensure_dsa_namespace():
+-    """Lazily import the cudnn-frontend DSA namespace."""
++    """Lazily import the HCU (hip_dsa) DSA namespace.
++
++    Only the namespace source changes: it is still cached in ``_DSA``, so every
++    ``_DSA.<op>`` call site in this module is untouched.
++    """
+     global _DSA
+     if _DSA is not None:
+         return
+     try:
+-        from cudnn import DSA as _ns
++        from hip_dsa import DSA as _ns
+     except ImportError as e:
+         raise ImportError(
+-            "cudnn-frontend DSA namespace not available. Install with "
+-            "`pip install nvidia-cudnn-frontend[cutedsl]`."
++            "hip_dsa DSA namespace not available. Install the hip_dsa package."
+         ) from e
+     _DSA = _ns
+ 
+diff --git a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py b/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
+index 82578b0ee..774b38fa0 100644
+--- a/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
++++ b/megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py
+@@ -906,15 +906,16 @@ def _dsa_fwd_flash_mla(
+         attn_sink = attn_sink_padded
+ 
+     with torch.cuda.nvtx.range("flash_mla_sparse_fwd"):
+-        out, _max_logits, lse = _flash_mla_sparse_fwd(
+-            q,
+-            kv_3d,
+-            indices,
+-            softmax_scale,
+-            d_v=d_v,
++        from hip_dsa import sparse_attn_forward
++
++        out, lse = sparse_attn_forward(
++            q=q,
++            kv=kv_3d,
+             attn_sink=attn_sink,
++            topk_idxs=topk_idxs,
++            softmax_scale=softmax_scale,
+             topk_length=topk_length,
+-            indexer_topk=0,
++            d_v=d_v,
+         )
+ 
+     if padded_num_heads != actual_num_heads:
+@@ -925,16 +925,19 @@ def _dsa_fwd_flash_mla(
+ 
+ 
+ def _ensure_dsa_namespace() -> None:
+-    """Lazily import the cudnn-frontend DSA namespace."""
++    """Lazily import the HCU (hip_dsa) DSA namespace.
++
++    Only the namespace source changes: it is still cached in ``_cudnn_dsa``, so
++    every ``_cudnn_dsa.<op>`` call site in this module is untouched.
++    """
+     global _cudnn_dsa
+     if _cudnn_dsa is not None:
+         return
+     try:
+-        from cudnn import DSA as _ns
++        from hip_dsa import DSA as _ns
+     except ImportError as e:
+         raise ImportError(
+-            "cudnn-frontend DSA namespace not available. Install with "
+-            "`pip install nvidia-cudnn-frontend[cutedsl]`."
++            "hip_dsa DSA namespace not available. Install the hip_dsa package."
+         ) from e
+     _cudnn_dsa = _ns
+ 
+diff --git a/megatron/core/utils.py b/megatron/core/utils.py
+index eb2bb05d2..27cd41043 100644
+--- a/megatron/core/utils.py
++++ b/megatron/core/utils.py
+@@ -555,9 +555,9 @@ def _missing_cudnn_dsa_kernel_dependencies() -> List[str]:
+     except ImportError:
+         missing.append("flash_mla")
+     try:
+-        from cudnn import DSA  # noqa: F401
++        from hip_dsa import DSA as _ns  # noqa: F401
+     except ImportError:
+-        missing.append("cudnn-frontend DSA (nvidia-cudnn-frontend[cutedsl])")
++        missing.append("HIP DSA (hip_dsa)")
+     return missing
+ 
+ 
+diff --git a/tests/unit_tests/transformer/experimental_attention_variant/dsa_native_parity_utils.py b/tests/unit_tests/transformer/experimental_attention_variant/dsa_native_parity_utils.py
+index 4c4532491..e0f13c677 100644
+--- a/tests/unit_tests/transformer/experimental_attention_variant/dsa_native_parity_utils.py
++++ b/tests/unit_tests/transformer/experimental_attention_variant/dsa_native_parity_utils.py
+@@ -29,13 +29,11 @@ def _skip_if_backend_unavailable(kernel_backend: str) -> None:
+     if not torch.cuda.is_available():
+         pytest.skip("CUDA is required for DSA backend/native parity tests")
+     if kernel_backend == "cudnn":
+-        if torch.cuda.get_device_capability()[0] < 9:
+-            pytest.skip("cuDNN fused DSA requires SM90+")
+         missing = []
+         try:
+-            from cudnn import DSA  # noqa: F401
++            from hip_dsa import DSA  # noqa: F401
+         except ImportError:
+-            missing.append("cudnn-frontend DSA")
++            missing.append("HIP DSA (hip_dsa)")
+         try:
+             from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+         except ImportError:
+diff --git a/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_backend_tp_sp_parity.py b/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_backend_tp_sp_parity.py
+index 854717c19..49d499096 100644
+--- a/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_backend_tp_sp_parity.py
++++ b/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_backend_tp_sp_parity.py
+@@ -60,13 +60,11 @@ def _skip_if_backend_unavailable(backend: str) -> None:
+     if Utils.world_size < 4:
+         pytest.skip("TP2+CP2 DSA parity requires at least 4 distributed ranks")
+     if backend == "cudnn":
+-        if torch.cuda.get_device_capability()[0] < 9:
+-            pytest.skip("cuDNN fused DSA path requires SM90+")
+         missing = []
+         try:
+-            from cudnn import DSA  # noqa: F401
++            from hip_dsa import DSA  # noqa: F401
+         except ImportError:
+-            missing.append("cudnn-frontend DSA")
++            missing.append("HIP DSA (hip_dsa)")
+         try:
+             from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+         except ImportError:
+diff --git a/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_native_parity.py b/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_native_parity.py
+--- a/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_native_parity.py
++++ b/tests/unit_tests/transformer/experimental_attention_variant/test_dsa_native_parity.py
+@@ -67,13 +67,11 @@ def test_unfused_absorbed_mla_dsa_matches_native(
+ def _skip_if_fused_dsa_unavailable() -> None:
+     if not torch.cuda.is_available():
+         pytest.skip("CUDA is required for fused DSA parity")
+-    if torch.cuda.get_device_capability()[0] < 9:
+-        pytest.skip("cudnn fused DSA path requires SM90+")
+     missing = []
+     try:
+-        from cudnn import DSA  # noqa: F401
++        from hip_dsa import DSA  # noqa: F401
+     except ImportError:
+-        missing.append("cudnn-frontend DSA (nvidia-cudnn-frontend[cutedsl]>=1.24.1)")
++        missing.append("HIP DSA (hip_dsa)")
+     try:
+         from flash_mla import flash_mla_sparse_fwd  # noqa: F401
+     except ImportError:
+@@ -1392,19 +1390,23 @@ def test_flash_mla_topk_alignment_uses_sm100_block(monkeypatch):
+ 
+ 
+ def test_dsa_fwd_flash_mla_pads_topk_to_flashmla_block(monkeypatch):
++    import hip_dsa
++
+     seen = {}
+ 
+-    def fake_flash_mla(q, kv, indices, sm_scale, d_v, attn_sink, topk_length, indexer_topk):
+-        seen["indices"] = indices
++    def fake_sparse_attn_forward(
++        q, kv, attn_sink, topk_idxs, *, softmax_scale=1.0, topk_length=None, d_v=512
++    ):
++        seen["indices"] = topk_idxs
+         seen["topk_length"] = topk_length
++        seen["d_v"] = d_v
+         return (
+             torch.zeros((q.size(0), q.size(1), d_v), dtype=q.dtype),
+             torch.zeros((q.size(0), q.size(1)), dtype=torch.float32),
+-            torch.zeros((q.size(0), q.size(1)), dtype=torch.float32),
+         )
+ 
+     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_flash_mla", lambda: None)
+-    monkeypatch.setattr(dsa_cudnn_kernels, "_flash_mla_sparse_fwd", fake_flash_mla)
++    monkeypatch.setattr(hip_dsa, "sparse_attn_forward", fake_sparse_attn_forward)
+     monkeypatch.setattr(dsa_cudnn_kernels, "_get_topk_alignment", lambda: 512)
+     monkeypatch.setattr(dsa_cudnn_kernels, "_get_head_padding", lambda num_heads: num_heads)
+ 
+@@ -1421,12 +1423,17 @@ def test_dsa_fwd_flash_mla_pads_topk_to_flashmla_block(monkeypatch):
+         topk_length=topk_length,
+     )
+ 
+-    assert seen["indices"].shape == (2, 1, 512)
+-    torch.testing.assert_close(seen["indices"][:, 0, :3], topk_idxs)
++    # The HIP kernel takes the flat (rows, topk) index tensor, not the
++    # cuDNN/FlashMLA (rows, h_kv, topk) layout.
++    assert seen["indices"].shape == (2, 512)
++    torch.testing.assert_close(seen["indices"][:, :3], topk_idxs)
+     torch.testing.assert_close(
+-        seen["indices"][:, 0, 3:], torch.full((2, 509), -1, dtype=torch.int32)
++        seen["indices"][:, 3:], torch.full((2, 509), -1, dtype=torch.int32)
+     )
+     torch.testing.assert_close(seen["topk_length"], topk_length)
++    # d_v must reach the kernel: hip_dsa rejects anything but 512 itself, so a
++    # dropped d_v would silently coerce every call to 512.
++    assert seen["d_v"] == 4
+ 
+ 
+ def test_cudnn_indexer_topk_scores_local_varlen_keeps_compact_query_rows(monkeypatch):
