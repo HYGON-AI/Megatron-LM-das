@@ -168,13 +168,16 @@ Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_
 针对MoE模型，在开启ep overlap加速模型训练时，项目支持额外开启full recomputation，用以降低显存占用。<br>
 项目实现了两种ep overlap和full recomputation的结合方案。
 + 第一种方案如下图所示，该方案中一次前反向计算中的重计算与反向计算属于同一transformer layer，由于重计算与反向计算的依赖关系，只能掩盖2/3的a2a通信。
+
 <figure style="text-align:center;">
   <img src=./docs/source/images/ep_overlap_full_recomputation_1.png alt="示例图" style="width: 100%; height: auto;"/>
   <figcaption>
   ep overlap和full recomputation结合方案一
   </figcaption>
 </figure>
-+ 第二种方案如下图所示，该方案对计算/通信调度进行了调整，提前一层transformer layer的重计算，可以解除一次前反向计算中重计算/反向计算依赖关系，最终能掩盖的更多的a2a通信。对于有N层layer的transformer block，该方案能掩盖 $\frac{6N - 2}{6N}$ 的a2a通信。需要注意的是该方案仅适用于 N > 1 的场景。
+
++ 第二种方案如下图所示，该方案对计算/通信调度进行了调整，提前一层transformer layer的重计算，可以解除一次前反向计算中重计算/反向计算依赖关系，最终能掩盖的更多的a2a通信。对于有N层layer的transformer block，该方案能掩盖 $\frac{6N - 2}{6N}$ 的a2a通信。**需要注意的是该方案仅适用于 $N > 1$ 的场景。**
+
 <figure style="text-align:center;">
   <img src=./docs/source/images/ep_overlap_full_recomputation_2.png alt="示例图" style="width: 100%; height: auto;"/>
   <figcaption>
