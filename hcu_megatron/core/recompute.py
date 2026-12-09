@@ -155,6 +155,7 @@ def checkpointed_forward(
         else:
             # Note: original block-branch no-checkpoint path omitted padding_mask
             # (relied on its default=None); restored here for consistency.
+            micro_sp_idx_ = None if micro_sp_idx is None else torch.tensor([micro_sp_idx], device='cuda', dtype=torch.int32)
             args = args + (micro_sp_idx_,)
             hidden_states, context = cf(*args)
 

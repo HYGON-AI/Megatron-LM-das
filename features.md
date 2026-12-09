@@ -147,8 +147,8 @@ Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_
 --dump-pp-data-dir <dir to write pp schedule data>   # 数据保存目录。可选参数，模型为<工作目录>/pp_data
 ```
 
-### 项目支持 Mega Moe
-+ 项目支持Mega Moe，将MoE层的all-to-all 通信与 grouped GEMM 融合，该功能参考[AMD Primus](https://github.com/AMD-AGI/Primus-Turbo/blob/main/docs/README_Mega_MoE.md)项目，使用如下参数开启：
+### 项目支持 Mega MoE
++ 项目支持Mega MoE，将MoE层的all-to-all 通信与 grouped GEMM 融合，该功能参考[AMD Primus](https://github.com/AMD-AGI/Primus-Turbo/blob/main/docs/README_Mega_MoE.md)项目，使用如下参数开启：
 ```
 --enable-mega-moe
 ```
@@ -163,3 +163,30 @@ Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_
 
 ### 项目支持TAOT
 + 项目支持基于拓扑感知规划和临时专家副本的MoE专家并行负载均衡方案。具体使用说明见[TAOT](./docs/features/taot.md)
+
+### 项目支持MoE模型同时开启ep overlap和full recomputation
+针对MoE模型，在开启ep overlap加速模型训练时，项目支持额外开启full recomputation，用以降低显存占用。<br>
+项目实现了两种ep overlap和full recomputation的结合方案。
++ 第一种方案如下图所示，该方案中一次前反向计算中的重计算与反向计算属于同一transformer layer，由于重计算与反向计算的依赖关系，只能掩盖2/3的a2a通信。
+<figure style="text-align:center;">
+  <img src=./docs/source/images/ep_overlap_full_recomputation_1.png alt="示例图" style="width: 100%; height: auto;"/>
+  <figcaption>
+  ep overlap和full recomputation结合方案一
+  </figcaption>
+</figure>
++ 第二种方案如下图所示，该方案对计算/通信调度进行了调整，提前一层transformer layer的重计算，可以解除一次前反向计算中重计算/反向计算依赖关系，最终能掩盖的更多的a2a通信。对于有N层layer的transformer block，该方案能掩盖 $\frac{6N - 2}{6N}$ 的a2a通信。需要注意的是该方案仅适用于 N > 1 的场景。
+<figure style="text-align:center;">
+  <img src=./docs/source/images/ep_overlap_full_recomputation_2.png alt="示例图" style="width: 100%; height: auto;"/>
+  <figcaption>
+  ep overlap和full recomputation结合方案二
+  </figcaption>
+</figure>
+
+使用该特性需要在脚本中增加以下参数：
+```
+--integrate-recompute-to-ep-comm-overlap
+```
+如果使用第二种调度方案，需要额外增加以下参数：
+```
+--ep-overlap-early-recompute
+```
