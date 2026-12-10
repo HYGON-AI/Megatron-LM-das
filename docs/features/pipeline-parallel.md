@@ -93,7 +93,7 @@ dualpipev可通过指定每个stage中transformer层数的方式对网络进行�
 ```
 
 <div align="center">
-  <img src="../source/images/dualpipev-2.png" alt="示例图" style="width: 50%; height: auto;" />
+  <img src="../source/images/dualpipev-2.png" alt="示例图" style="width: 40%; height: auto;" />
   <p>图7. dualpipev切分，图中数字为每个chunk中的transformer层数。该情形下，可设置num-layers-to-build为[2,3,1,4,3,2,1,3]</p>
 </div>
 
