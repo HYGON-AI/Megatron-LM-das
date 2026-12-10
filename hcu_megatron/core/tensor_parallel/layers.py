@@ -7,7 +7,7 @@ import warnings
 from typing import Callable, List, Optional
 
 try:
-    import flux
+    import byte_flux as flux
 except ImportError:
     warnings.warn("flux is NOT installed")
 
