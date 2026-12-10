@@ -7,12 +7,12 @@ gelu激活函数会产生大量的数据，但本身的计算量很小。此时�
 ### 解决方法
 
 <div align="center">
-  <img src="../source/images/sources_images_activation_function_a.png" alt="示例图" style="width: 80%; height: auto;" />
+  <img src="../source/images/sources_images_activation_function_a.png" alt="示例图" style="width: 60%; height: auto;" />
   <p>图1. 重计算与反向绑定</p>
 </div>
 
 <div align="center">
-  <img src="../source/images/sources_images_activation_function_b.png" alt="示例图" style="width: 80%; height: auto;" />
+  <img src="../source/images/sources_images_activation_function_b.png" alt="示例图" style="width: 60%; height: auto;" />
   <p>图2. 灵活插入重计算</p>
 </div>
 
