@@ -813,8 +813,8 @@ class TransformerConfig:
             self.account_for_embedding_in_pipeline_split or self.account_for_loss_in_pipeline_split
         ):
             raise ValueError(
-                "num_layers_in_first_pipeline_stage and num_layers_in_last_pipeline_stage cannot be"
-                "set at the same time with account_for_embedding_in_pipeline_split"
+                "num_layers_in_first_pipeline_stage and num_layers_in_last_pipeline_stage cannot be "
+                "set at the same time with account_for_embedding_in_pipeline_split "
                 "and account_for_loss_in_pipeline_split"
             )
 
