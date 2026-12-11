@@ -181,8 +181,8 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && das-install transformer-engine ${TORCH_TAG} \
     && das-install deep-ep ${TORCH_TAG} \
     && das-install fast-hadamard-transform ${TORCH_TAG} \
-    && das-install hip-dsa ${TORCH_TAG} \
-    && das-install mhc-fused-kernel ${TORCH_TAG} \
+    && das-install flash-train ${TORCH_TAG} \
+    && das-install flydsl ${TORCH_TAG} \
     && das-install flash-mla ${TORCH_TAG} \
     && das-install tilelang ${TORCH_TAG} \
     && das-install byte-flux ${TORCH_TAG} \
