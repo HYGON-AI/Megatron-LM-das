@@ -155,6 +155,7 @@ def checkpointed_forward(
         else:
             # Note: original block-branch no-checkpoint path omitted padding_mask
             # (relied on its default=None); restored here for consistency.
+            micro_sp_idx_ = None if micro_sp_idx is None else torch.tensor([micro_sp_idx], device='cuda', dtype=torch.int32)
             args = args + (micro_sp_idx_,)
             hidden_states, context = cf(*args)
 
@@ -170,37 +171,28 @@ def checkpointed_forward(
     if self.config.recompute_method == 'uniform':
         # Uniformly divide the total number of layers and checkpoint
         # the input activation of each divided chunk.
-        if not getattr(self.config, 'swap_attention', False):
-            layer_idx = 0
-            while layer_idx < self.num_layers_per_pipeline_rank:
-                chunk_end = min(
-                    layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
-                )
-                chunk_runner(layer_idx, chunk_end, True)
-                layer_idx += self.config.recompute_num_layers
-        else:
-            for layer_idx in range(self.num_layers_per_pipeline_rank):
-                chunk_runner(layer_idx, layer_idx + 1, False)
-
+        layer_idx = 0
+        while layer_idx < self.num_layers_per_pipeline_rank:
+            chunk_end = min(
+                layer_idx + self.config.recompute_num_layers, self.num_layers_per_pipeline_rank
+            )
+            chunk_runner(layer_idx, chunk_end, True)
+            layer_idx += self.config.recompute_num_layers
     elif self.config.recompute_method == 'block':
         # Checkpoint the input activation of only a set number of individual
         # layers and skip the rest. Need at least one input tensor with
         # gradient computation for the re-entrant autograd engine, so under
         # FP8/FP4 we skip checkpointing while hidden_states.requires_grad
         # is False (these slots get pushed past the recompute window).
-        if not getattr(self.config, 'swap_attention', False):
-            recompute_skip_num_layers = 0
-            for layer_idx in range(self.num_layers_per_pipeline_rank):
-                if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
-                    recompute_skip_num_layers += 1
-                use_checkpoint = (
-                    layer_idx >= recompute_skip_num_layers
-                    and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
-                )
-                chunk_runner(layer_idx, layer_idx + 1, use_checkpoint)
-        else:
-            for layer_idx in range(self.num_layers_per_pipeline_rank):
-                chunk_runner(layer_idx, layer_idx + 1, False)
+        recompute_skip_num_layers = 0
+        for layer_idx in range(self.num_layers_per_pipeline_rank):
+            if (self.config.fp8 or self.config.fp4) and not hidden_states.requires_grad:
+                recompute_skip_num_layers += 1
+            use_checkpoint = (
+                layer_idx >= recompute_skip_num_layers
+                and layer_idx < self.config.recompute_num_layers + recompute_skip_num_layers
+            )
+            chunk_runner(layer_idx, layer_idx + 1, use_checkpoint)
     elif recompute_layer_ids is not None:
         for layer_idx in range(self.num_layers_per_pipeline_rank):
             global_layer_idx = layer_idx + get_transformer_layer_offset(self.config, self.vp_stage)
