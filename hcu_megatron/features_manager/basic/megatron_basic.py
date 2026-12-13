@@ -15,7 +15,10 @@ class MegatronBasicFeature(AbstractFeature):
         super().__init__('megatron-basic', optimization_level=0)
 
     def register_args(self, parser: ArgumentParser):
+        from hcu_megatron.core.tensor_parallel.generalized_tensor_parallelism import register_args as register_gtp_args
+
         group = parser.add_argument_group(title=self.feature_name)
+        register_gtp_args(group)
         group.add_argument('--use-ckpt-memory-cache', action='store_true', default=False,
                     help='Whether to enable memory caching for checkpoints (to speed up access by keeping checkpoints in memory)')
 
@@ -30,6 +33,10 @@ class MegatronBasicFeature(AbstractFeature):
         self.register_training_patches(patch_manager, args)
         self.register_miscellaneous_patches(patch_manager, args)
         self.register_core_dist_checkpointing_patches(patch_manager, args)
+        if getattr(args, 'gtp_shard_vocab', False) or getattr(args, 'gtp_shard_tied_vocab', False):
+            from hcu_megatron.core.tensor_parallel.generalized_tensor_parallelism.integration import register_patches
+
+            register_patches(patch_manager)
 
     def register_core_dist_checkpointing_patches(self, patch_manager, args):
         if args.use_ckpt_memory_cache:
