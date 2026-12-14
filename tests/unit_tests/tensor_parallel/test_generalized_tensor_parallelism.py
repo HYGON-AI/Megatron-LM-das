@@ -166,5 +166,3 @@ class TestGTPVocabulary(unittest.TestCase):
                 self.assertEqual(grad[valid:].count_nonzero().item(), 0)
 
 
-if __name__ == "__main__":
-    unittest.main()

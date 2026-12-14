@@ -14,7 +14,6 @@ from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel
 
 from hcu_megatron.training import get_args
 
-from .grad_sync import start_grad_sync_wrapper
 from .shard_embedding import configure_vocab_gradient, local_vocab_range, lookup_shard
 from .vocab_loss import local_vocab_cross_entropy
 
@@ -63,8 +62,6 @@ def configure_model(model, args):
         return
 
     bound = getattr(args, 'gtp_vocab_token_bound', 0)
-    if bound < 0:
-        raise ValueError('--gtp-vocab-token-bound must be nonnegative')
     for weight in weights:
         configure_vocab_gradient(weight, config.calculate_per_token_loss)
     if embedding is not None:
@@ -168,14 +165,3 @@ def postprocess_wrapper(original):
                 kwargs['output_processor'] = _training_loss
         return original(model, *args, **kwargs)
     return postprocess
-
-
-def register_patches(manager):
-    gpt = 'megatron.core.models.gpt.gpt_model.GPTModel'
-    layers = 'megatron.core.tensor_parallel.layers'
-    manager.register_patch(gpt + '.__init__', model_init_wrapper, apply_wrapper=True)
-    manager.register_patch(gpt + '._postprocess', postprocess_wrapper, apply_wrapper=True)
-    manager.register_patch(layers + '.VocabParallelEmbedding.forward', embedding_forward_wrapper, apply_wrapper=True)
-    manager.register_patch(layers + '.ColumnParallelLinear.forward', output_forward_wrapper, apply_wrapper=True)
-    manager.register_patch('megatron.core.distributed.param_and_grad_buffer._ParamAndGradBucketGroup.start_grad_sync',
-                           start_grad_sync_wrapper, apply_wrapper=True)
