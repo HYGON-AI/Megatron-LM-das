@@ -61,6 +61,7 @@ def forward_backward_ripipe_pipelining(
     adjust_tensor_shapes_fn: Optional[Callable] = None,  # unused
     p2p_communicator: Optional[P2PCommunicator] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
+    force_all_reduce: Optional[bool] = False,
 ):
     """Run interleaved 1F1B schedule (model split into model chunks), with
     communication between pipeline stages as needed, enhanced with RI-PIPE
@@ -144,12 +145,13 @@ def forward_backward_ripipe_pipelining(
 
     # Initialize RI-PIPE specific components
     args = get_args()
-    pipeline_checkpoint_manager = None
-    if args.recompute_in_bubble or args.recompute_in_advance:
-        pipeline_checkpoint_manager = get_pipeline_checkpoint_manager(
-            num_of_chunks=len(model))
-        pipeline_checkpoint_manager.open_ri_pipe = True
-        pipeline_checkpoint_manager.do_pre_recompute = True
+    if not (args.recompute_in_bubble ^ args.recompute_in_advance):
+        raise ValueError("RiPipe requires exactly one recompute mode")
+    if config.overlap_moe_expert_parallel_comm:
+        raise ValueError("RiPipe requires the conventional interleaved schedule")
+    pipeline_checkpoint_manager = get_pipeline_checkpoint_manager(num_of_chunks=len(model))
+    pipeline_checkpoint_manager.open_ri_pipe = not forward_only
+    pipeline_checkpoint_manager.do_pre_recompute = not forward_only
 
     # Needed only when gradients are finalized in M-Core
     if config.finalize_model_grads_func is not None and not forward_only:
@@ -334,8 +336,8 @@ def forward_backward_ripipe_pipelining(
         """ripipe related, needed by recompute_in_bubble function, used to determine
         whether a mircobatch needs to be recomputed in the 1f1b stage."""
         gid, intro_group_bid, chunk_id = get_chunk_batch_id(fk, forward=True)
-        # Fix: Consider all chunk IDs, not just chunk_id == 0, to match the old version behavior
-        if gid < 2:
+        # Only chunk zero holds activations across the entire pipeline round trip.
+        if chunk_id != 0 or gid < 2:
             return False
         elif gid < 2 + num_microbatches_recompute_steady_groups:
             if intro_group_bid >= (1 + 2 * pipeline_parallel_rank):
@@ -482,32 +484,44 @@ def forward_backward_ripipe_pipelining(
             virtual_microbatch_id, model_chunk_id, microbatch_id
         )
 
-        # Set the virtual pipeline model parallel rank before forward pass
+        nonlocal num_microbatches_recompute_forward
         parallel_state.set_virtual_pipeline_model_parallel_rank(model_chunk_id)
-        output_tensor, num_tokens = forward_step(
-            forward_step_func,
-            data_iterator[model_chunk_id],
-            model[model_chunk_id],
-            num_microbatches,
-            input_tensor,
-            forward_data_store,
-            config,
-            cp_group_size=pg_collection.cp.size(),
-            collect_non_loss_data=collect_non_loss_data,
-            checkpoint_activations_microbatch=checkpoint_activations_microbatch,
-            is_first_microbatch=check_first_val_step(
-                first_val_step,
-                forward_only,
-                is_first_microbatch_for_model_chunk(virtual_microbatch_id),
-            ),
-            current_microbatch=microbatch_id,
-            vp_stage=model_chunk_id,
-            is_last_stage=_is_vp_last_stage(vp_stage=model_chunk_id) and is_pp_last_stage(pp_group),
-        )
-
-        # RI-PIPE: When a microbatch finish its forward pass, save needed recomputation
-        # functions for this microbatch.
-        if args.recompute_in_bubble or args.recompute_in_advance:
+        # Decide once, independent of P2P overlap. Only the initial window spends budget.
+        if (args.recompute_in_advance and model_chunk_id == num_model_chunks - 1
+                and is_pp_last_stage(pp_group)):
+            # The last virtual stage immediately runs backward without waiting for a peer.
+            pipeline_checkpoint_manager.disable_recompute()
+        elif args.recompute_in_bubble and not forward_only:
+            if virtual_microbatch_id < pipeline_parallel_size * num_model_chunks:
+                pipeline_checkpoint_manager.disable_recompute()
+            elif num_microbatches_recompute_forward > 0:
+                num_microbatches_recompute_forward -= 1
+            elif not (num_microbatches_recompute and should_recompute(virtual_microbatch_id)):
+                pipeline_checkpoint_manager.disable_recompute()
+        try:
+            output_tensor, num_tokens = forward_step(
+                forward_step_func,
+                data_iterator[model_chunk_id],
+                model[model_chunk_id],
+                num_microbatches,
+                input_tensor,
+                forward_data_store,
+                config,
+                cp_group_size=pg_collection.cp.size(),
+                collect_non_loss_data=collect_non_loss_data,
+                checkpoint_activations_microbatch=checkpoint_activations_microbatch,
+                is_first_microbatch=check_first_val_step(
+                    first_val_step,
+                    forward_only,
+                    is_first_microbatch_for_model_chunk(virtual_microbatch_id),
+                ),
+                current_microbatch=microbatch_id,
+                vp_stage=model_chunk_id,
+                is_last_stage=_is_vp_last_stage(vp_stage=model_chunk_id) and is_pp_last_stage(pp_group),
+            )
+        finally:
+            pipeline_checkpoint_manager.enable_recompute()
+        if not forward_only:
             pipeline_checkpoint_manager.batch_fin(model_chunk_id)
 
         forward_step_helper_postprocess(model_chunk_id, output_tensor, num_tokens)
@@ -553,6 +567,20 @@ def forward_backward_ripipe_pipelining(
                 synchronized_model_chunks.add(grad_sync_chunk_id)
         disable_grad_sync()
 
+    prepared_backward = -1
+
+    def prepare_backward(k):
+        # Each chunk's FIFO follows the same microbatch order as the schedule table.
+        nonlocal prepared_backward
+        if k == prepared_backward:
+            return
+        if k != prepared_backward + 1:
+            raise RuntimeError(f"Out-of-order RiPipe backward {k} after {prepared_backward}")
+        chunk = get_model_chunk_id(k, forward=False)
+        parallel_state.set_virtual_pipeline_model_parallel_rank(chunk)
+        pipeline_checkpoint_manager.recompute_next(chunk)
+        prepared_backward = k
+
     def backward_step_helper(virtual_microbatch_id):
         """Helper method to run backward step with model split into chunks"""
         nonlocal output_tensor_grads
@@ -561,15 +589,8 @@ def forward_backward_ripipe_pipelining(
         # Set the virtual pipeline model parallel rank before processing recompute functions
         parallel_state.set_virtual_pipeline_model_parallel_rank(model_chunk_id)
 
-        # RI-PIPE: Ensure recompute operations are completed before backward pass
-        # This is critical to avoid the "recompute is not done" error
-        if pipeline_checkpoint_manager.open_ri_pipe and pipeline_checkpoint_manager.do_pre_recompute:
-            # Process any recompute functions in the chunk list before backward pass
-            # Only process recompute functions if the chunk_list for this model_chunk_id is not empty
-            # and chunk_do_recompute is enabled
-            if pipeline_checkpoint_manager.chunk_do_recompute and \
-               len(pipeline_checkpoint_manager.chunk_list[model_chunk_id]) > 0:
-                pipeline_checkpoint_manager.recompute_next(model_chunk_id)
+        # Fallback for a backward with no asynchronous prefetch.
+        prepare_backward(virtual_microbatch_id)
 
         input_tensor, output_tensor, output_tensor_grad = backward_step_helper_preprocess(
             virtual_microbatch_id, model_chunk_id
@@ -577,7 +598,7 @@ def forward_backward_ripipe_pipelining(
 
         # Use the original backward_step function without additional grad_sync manipulation
         input_tensor_grad = backward_step(
-            input_tensor, output_tensor, output_tensor_grad, model_type, config
+            input_tensor, output_tensor, output_tensor_grad, config
         )
 
         backward_step_helper_postprocess(virtual_microbatch_id)
@@ -696,15 +717,6 @@ def forward_backward_ripipe_pipelining(
     for k in range(num_warmup_microbatches):
         cur_model_chunk_id = get_model_chunk_id(k, forward=True)
 
-        # ripipe related, when use recompute_in_bubble function, do not do recompute
-        # for the first pp * vp microbatches.
-        if args.recompute_in_bubble:
-            if k < pipeline_parallel_size * num_model_chunks:
-                pipeline_checkpoint_manager.disable_recompute()
-            else:
-                num_microbatches_recompute_forward -= 1
-        if args.recompute_in_bubble or args.recompute_in_advance:
-            pipeline_checkpoint_manager.enable_recompute()
 
         if config.overlap_p2p_comm_warmup_flush:
             if (
@@ -873,15 +885,6 @@ def forward_backward_ripipe_pipelining(
 
         cur_model_chunk_id = get_model_chunk_id(forward_k, forward=True)
         
-        # ripipe related, when use recompute_in_bubble function, do not do recompute
-        # for the first pp * vp microbatches.
-        if args.recompute_in_bubble:
-            if forward_k < pipeline_parallel_size * num_model_chunks:
-                pipeline_checkpoint_manager.disable_recompute()
-            else:
-                num_microbatches_recompute_forward -= 1
-        if args.recompute_in_bubble or args.recompute_in_advance:
-            pipeline_checkpoint_manager.enable_recompute()
         
         if config.overlap_p2p_comm:
 
@@ -889,7 +892,6 @@ def forward_backward_ripipe_pipelining(
 
             # Sync forward recv
             def pp_pre_forward(vp_stage=None):
-                nonlocal num_microbatches_recompute_forward
                 if vp_stage is None:
                     vp_stage = get_model_chunk_id(forward_k, forward=True)
                 if not (_is_vp_first_stage(vp_stage=vp_stage) and is_pp_first_stage(pp_group)):
@@ -906,19 +908,6 @@ def forward_backward_ripipe_pipelining(
                             recv_prev_wait_handle.wait()
 
                 deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
-
-                # ripipe related, determine whether this microbatch should be recomputed
-                # when using recompute_in_bubble function.
-                if args.recompute_in_bubble:
-                    if num_microbatches_recompute_forward > 0:
-                        num_microbatches_recompute_forward -= 1
-                    elif num_microbatches_recompute > 0 and should_recompute(forward_k):
-                        pass
-                    else:
-                        pipeline_checkpoint_manager.disable_recompute()
-                
-                if args.recompute_in_bubble or args.recompute_in_advance:
-                    pipeline_checkpoint_manager.enable_recompute()
 
             # Async forward send / receive
             def pp_post_forward(output_tensor, vp_stage=None):
@@ -976,6 +965,7 @@ def forward_backward_ripipe_pipelining(
             # Sync backward recv
             def pp_pre_backward(vp_stage=None):
                 nonlocal recv_next_wait_handles
+                prepare_backward(backward_k)
                 if vp_stage is None:
                     vp_stage = get_model_chunk_id(backward_k, forward=False)
                 if not (_is_vp_last_stage(vp_stage=vp_stage) and is_pp_last_stage(pp_group)):
@@ -1045,15 +1035,6 @@ def forward_backward_ripipe_pipelining(
                 checkpoint_activations_microbatch=checkpoint_activations_microbatch,
             )
             
-            # ripipe related, actually do the recomputation.
-            if args.recompute_in_advance or args.recompute_in_bubble:
-                vpp_rank = get_model_chunk_id(k, forward=False)
-                # Set the virtual pipeline model parallel rank as in the original implementation
-                parallel_state.set_virtual_pipeline_model_parallel_rank(vpp_rank)
-                # TODO: remove chunk_list[0]) > 0
-                if len(pipeline_checkpoint_manager.chunk_list[vpp_rank]) > 0:
-                    pipeline_checkpoint_manager.recompute_next(vpp_rank)
-                
         else:  # No p2p overlap.
             backward_k = k
             output_tensor, input_tensor_grad = forward_backward_helper_wrapper(
@@ -1106,15 +1087,6 @@ def forward_backward_ripipe_pipelining(
                 output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
             
         # ripipe related, actually do the recomputation.
-        # Need to recompute in both p2p comm overlap and non-overlap cases
-        if args.recompute_in_advance or args.recompute_in_bubble:
-            # Fix: Use the correct model chunk ID for recompute
-            vpp_rank = get_model_chunk_id(backward_k, forward=False)
-            parallel_state.set_virtual_pipeline_model_parallel_rank(vpp_rank)
-            # TODO: remove chunk_list[0]) > 0
-            if len(pipeline_checkpoint_manager.chunk_list[vpp_rank]) > 0:
-                pipeline_checkpoint_manager.recompute_next(vpp_rank)
-                
     deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
     nvtx_range_pop(suffix="steady")
 
@@ -1122,22 +1094,6 @@ def forward_backward_ripipe_pipelining(
     nvtx_range_push(suffix="cooldown")
     curr_vp_stage = config.virtual_pipeline_model_parallel_size - 1
     if not forward_only:
-        # ripipe related, actually do the recomputation.
-        if args.recompute_in_advance:
-            # Fix: Use correct virtual pipeline rank for cooldown
-            vpp_rank = get_model_chunk_id(total_num_microbatches - 1, forward=False)
-            parallel_state.set_virtual_pipeline_model_parallel_rank(vpp_rank)
-            # TODO: remove chunk_list[0]) > 0
-            if len(pipeline_checkpoint_manager.chunk_list[vpp_rank]) > 0:
-                pipeline_checkpoint_manager.recompute_next(vpp_rank)
-        if args.recompute_in_bubble and num_microbatches_recompute > 0:
-            old_vpp_rank = parallel_state.get_virtual_pipeline_model_parallel_rank()
-            parallel_state.set_virtual_pipeline_model_parallel_rank(0)
-            # TODO: remove chunk_list[0]) > 0
-            if len(pipeline_checkpoint_manager.chunk_list[0]) > 0:
-                pipeline_checkpoint_manager.recompute_next_force(0)
-            parallel_state.set_virtual_pipeline_model_parallel_rank(old_vpp_rank)
-        
         if bwd_wait_handles is not None:
             for bwd_wait_handle in bwd_wait_handles.values():
                 bwd_wait_handle.wait()
@@ -1152,11 +1108,9 @@ def forward_backward_ripipe_pipelining(
                 )
             )
             
-        # ripipe related
-        if args.recompute_in_bubble:
-            num_microbatches_recompute_forward = 1
         for k in range(num_microbatches_remaining, total_num_microbatches):
             cur_model_chunk_id = get_model_chunk_id(k, forward=False)
+            prepare_backward(k)
             if (
                 not (_is_vp_last_stage(vp_stage=cur_model_chunk_id) and is_pp_last_stage(pp_group))
                 and k != 0
@@ -1184,8 +1138,7 @@ def forward_backward_ripipe_pipelining(
             if config.overlap_p2p_comm_warmup_flush and not is_pp_last_stage(
                 p2p_communicator.pp_group
             ):
-                # bwd_recv_buffer[k % bwd_recv_buffer_size], bwd_wait_recv_handles = (
-                out_tensor, bwd_wait_recv_handles = (
+                bwd_recv_buffer[k % bwd_recv_buffer_size], bwd_wait_recv_handles = (
                     p2p_communicator.send_backward_recv_backward(
                         input_tensor_grad=None,  # No input_tensor_grad to send.
                         recv_next=recv_next,
@@ -1203,42 +1156,53 @@ def forward_backward_ripipe_pipelining(
             if _is_vp_first_stage(vp_stage=cur_model_chunk_id) and is_pp_first_stage(pp_group):
                 input_tensor_grad = None
 
-            # ripipe related, use async communication
-            out_tensor, bwd_wait_handles = p2p_communicator.send_backward_recv_backward(
-                input_tensor_grad, recv_next=recv_next, tensor_shape=tensor_shape, 
-                overlap_p2p_comm=True
-            )
-            output_tensor_grads[next_backward_model_chunk_id].append(
-                out_tensor
-            )
-
-            # ripipe related, actually do the recomputation
-            if args.recompute_in_bubble and num_microbatches_recompute > 0 and \
-                    num_microbatches_recompute_forward < num_microbatches_recompute:
-                old_vpp_rank = parallel_state.get_virtual_pipeline_model_parallel_rank()
-                parallel_state.set_virtual_pipeline_model_parallel_rank(0)
-                # TODO: remove chunk_list[0]) > 0
-                if len(pipeline_checkpoint_manager.chunk_list[0]) > 0:
-                    pipeline_checkpoint_manager.recompute_next_force(0)
-                parallel_state.set_virtual_pipeline_model_parallel_rank(old_vpp_rank)
-                num_microbatches_recompute_forward += 1
-            if args.recompute_in_advance and k != (total_num_microbatches - 1):
-                vpp_rank = get_model_chunk_id(k + 1, forward=False)
-                parallel_state.set_virtual_pipeline_model_parallel_rank(vpp_rank)
-                # TODO: remove chunk_list[0]) > 0
-                if len(pipeline_checkpoint_manager.chunk_list[vpp_rank]) > 0:
-                    pipeline_checkpoint_manager.recompute_next(vpp_rank)
-                
-            # ripipe related, use async communication
-            if config.overlap_p2p_comm and bwd_wait_handles is not None:
-                if isinstance(bwd_wait_handles, dict):
-                    for wait_handle in bwd_wait_handles.values():
-                        if hasattr(wait_handle, 'wait'):
-                            wait_handle.wait()
+            if config.overlap_p2p_comm_warmup_flush:
+                if not is_pp_last_stage(p2p_communicator.pp_group):
+                    _, bwd_wait_handles = p2p_communicator.send_backward_recv_backward(
+                        input_tensor_grad,
+                        recv_next=False,
+                        tensor_shape=tensor_shape,
+                        overlap_p2p_comm=True,
+                    )
                 else:
-                    for wait_handle in bwd_wait_handles:
-                        if hasattr(wait_handle, 'wait'):
-                            wait_handle.wait()
+                    bwd_recv_buffer[k % bwd_recv_buffer_size], bwd_wait_handles = (
+                        p2p_communicator.send_backward_recv_backward(
+                            input_tensor_grad,
+                            recv_next=recv_next,
+                            tensor_shape=tensor_shape,
+                            overlap_p2p_comm=True,
+                        )
+                    )
+
+                if send_prev_wait_handle is not None:
+                    send_prev_wait_handle.wait()
+                if bwd_wait_handles is not None:
+                    send_prev_wait_handle = (
+                        bwd_wait_handles.pop("send_prev")
+                        if "send_prev" in bwd_wait_handles
+                        else None
+                    )
+                    if "recv_next" in bwd_wait_handles:
+                        recv_next_wait_handles.append(bwd_wait_handles.pop("recv_next"))
+                if recv_next:
+                    output_tensor_grads[next_backward_model_chunk_id].append(
+                        bwd_recv_buffer[k % bwd_recv_buffer_size]
+                    )
+                    bwd_recv_buffer[(k + 1) % bwd_recv_buffer_size] = None
+
+            else:
+                # Keep the receive outstanding while preparing exactly the next backward.
+                output_tensor_grad, handles = p2p_communicator.send_backward_recv_backward(
+                    input_tensor_grad, recv_next=recv_next, tensor_shape=tensor_shape,
+                    overlap_p2p_comm=True,
+                )
+                if k + 1 < total_num_microbatches:
+                    prepare_backward(k + 1)
+                if handles:
+                    for handle in handles.values() if isinstance(handles, dict) else handles:
+                        handle.wait()
+                if recv_next:
+                    output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
 
         if send_prev_wait_handle is not None:
             send_prev_wait_handle.wait()
@@ -1276,6 +1240,7 @@ def forward_backward_ripipe_pipelining(
             model,
             total_num_tokens if config.calculate_per_token_loss else None,
             pg_collection=pg_collection,
+            force_all_reduce=force_all_reduce,
         )
 
     # Restore config.grad_sync_func and config.param_sync_func.

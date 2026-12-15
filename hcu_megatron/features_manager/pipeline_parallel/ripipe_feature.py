@@ -15,7 +15,8 @@ class RiPipeFeature(AbstractFeature):
         group.add_argument('--recompute-in-bubble', action='store_true',
                            help='use bubble to do recompute to reduce memory')
         group.add_argument('--recompute-in-advance', action='store_true',
-                           help='recompute early to reduce bubble and improve training.')
+                           help='Recompute before backward. Requires --num-layers-per-virtual-pipeline-stage 1 '
+                                'and full/block recomputation.')
 
     def pre_validate_args(self, args):
         return args
@@ -28,34 +29,41 @@ class RiPipeFeature(AbstractFeature):
         if getattr(args, 'recompute_in_bubble', False) or getattr(args, 'recompute_in_advance', False):
             assert args.schedule_method == "ripipe", "--recompute-in-bubble or --recompute-in-advance requires --schedule-method=ripipe"
         
+        if args.schedule_method == "ripipe" and not (
+            getattr(args, 'recompute_in_bubble', False) or getattr(args, 'recompute_in_advance', False)
+        ):
+            raise ValueError("Choose --recompute-in-bubble or --recompute-in-advance for RiPipe")
+
         # Feature-specific validation and argument adjustments.
         if getattr(args, 'recompute_in_advance', False):
             # Check incompatible features.
             incompatible_features_for_advance = []
             if getattr(args, 'recompute_method', None) == "uniform":
                 incompatible_features_for_advance.append("uniform recompute")
-            if getattr(args, 'selective_recompute', False):
+            if getattr(args, 'recompute_granularity', None) == 'selective':
                 incompatible_features_for_advance.append("selective recompute")
             if getattr(args, 'adaptive_selective_recompute', False):
                 incompatible_features_for_advance.append("adaptive selective recompute")
-            if getattr(args, 'no_align_grad_reduce', False):
+            if not getattr(args, 'align_grad_reduce', True):
                 incompatible_features_for_advance.append("no-align-grad-reduce")
-            if getattr(args, 'no_overlap_p2p_communication', False):
+            if not getattr(args, 'overlap_p2p_comm', True):
                 incompatible_features_for_advance.append("no-overlap-p2p-communication")
             
             if incompatible_features_for_advance:
                 incompatible_str = ", ".join(incompatible_features_for_advance)
                 raise AssertionError(f'--recompute-in-advance is not compatible with {incompatible_str}')
             
-            # Feature-specific validation.
-            if getattr(args, 'recompute_method', None) == "uniform":
-                raise AssertionError('recompute_in_advance does not support uniform recompute_method')
+            if getattr(args, 'pipeline_model_parallel_size', 1) <= 1:
+                raise ValueError('--recompute-in-advance requires pipeline parallelism with interleaving')
+            layers_per_stage = getattr(args, 'num_layers_per_virtual_pipeline_stage', None)
+            if layers_per_stage != 1:
+                raise ValueError(
+                    '--recompute-in-advance requires --num-layers-per-virtual-pipeline-stage 1 '
+                    f'(got {layers_per_stage}). For ordinary block recomputation, remove '
+                    '--recompute-in-advance and --schedule-method ripipe.'
+                )
             if not getattr(args, 'recompute_num_layers', None):
-                raise AssertionError('recompute_num_layers can not be None or 0 when using recompute_in_advance')
-            if getattr(args, 'pipeline_model_parallel_size', 1) <= 1 or getattr(args, 'num_layers_per_virtual_pipeline_stage', None) is None:
-                raise AssertionError('recompute_in_advance only support pipelining with interleaving')
-            if getattr(args, 'num_layers_per_virtual_pipeline_stage', 1) != 1:
-                args.recompute_in_advance = False
+                raise AssertionError('Set --recompute-num-layers 1 to enable --recompute-in-advance')
             # Ensure recompute_granularity is set to "full" for riPipe to work properly
             args.recompute_granularity = "full"
             args.recompute_method = "block"
@@ -72,13 +80,13 @@ class RiPipeFeature(AbstractFeature):
                 incompatible_features_for_bubble.append("uniform recompute")
             if getattr(args, 'recompute_method', None) == "block":
                 incompatible_features_for_bubble.append("block recompute")
-            if getattr(args, 'selective_recompute', False):
+            if getattr(args, 'recompute_granularity', None) == 'selective':
                 incompatible_features_for_bubble.append("selective recompute")
             if getattr(args, 'adaptive_selective_recompute', False):
                 incompatible_features_for_bubble.append("adaptive selective recompute")
-            if getattr(args, 'no_align_grad_reduce', False):
+            if not getattr(args, 'align_grad_reduce', True):
                 incompatible_features_for_bubble.append("no-align-grad-reduce")
-            if getattr(args, 'no_overlap_p2p_communication', False):
+            if not getattr(args, 'overlap_p2p_comm', True):
                 incompatible_features_for_bubble.append("no-overlap-p2p-communication")
             if getattr(args, 'swap_attention', False):
                 incompatible_features_for_bubble.append("swap-attention")

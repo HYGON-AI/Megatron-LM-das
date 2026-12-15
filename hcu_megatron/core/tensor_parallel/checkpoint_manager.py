@@ -61,7 +61,12 @@ class PipelineCheckpointManager:
         self.chunk_do_recompute = True
 
 
-def get_pipeline_checkpoint_manager(num_of_chunks=2):
-    if PipelineCheckpointManager.instance is None:
-        PipelineCheckpointManager.instance = PipelineCheckpointManager(num_of_chunks=num_of_chunks)
+def get_pipeline_checkpoint_manager(num_of_chunks=None):
+    manager = PipelineCheckpointManager.instance
+    if manager is not None and num_of_chunks is not None and len(manager.chunk_list) != num_of_chunks:
+        if manager.open_ri_pipe or manager.checkpoint_list or any(manager.chunk_list):
+            raise RuntimeError("Cannot resize an active RiPipe checkpoint manager")
+        manager = None
+    if manager is None:
+        PipelineCheckpointManager.instance = PipelineCheckpointManager(num_of_chunks=num_of_chunks or 2)
     return PipelineCheckpointManager.instance
