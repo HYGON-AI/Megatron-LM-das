@@ -53,6 +53,7 @@ class MoEDispatchMetadata:
     """Owned by one layer-state; captured locally by recompute closures."""
 
     dispatcher: object
+    moe_enable_echo: bool
     echo_weights: list = field(default_factory=list)
 
     @property
@@ -76,6 +77,9 @@ class MoEDispatchMetadata:
         ]
 
     def install_echo_weights(self):
+        if not self.moe_enable_echo:
+            return
+
         # Also called inside checkpoint closures: a later microbatch may have
         # replaced the module's slots before this forward is recomputed.
         for module, index, weight in self.echo_weights:
@@ -83,6 +87,9 @@ class MoEDispatchMetadata:
 
     def detach_echo_weights(self, detach):
         """Route weight gradients back through the pre-dispatch schedule node."""
+        if not self.moe_enable_echo:
+            return
+
         detached_weights = []
         for module, index, weight in self.echo_weights:
             detached = detach(weight)
@@ -94,8 +101,11 @@ class MoEDispatchMetadata:
         self.echo_weights = detached_weights
 
 
-def new_dispatch_metadata(dispatcher):
+def build_dispatch_metadata(dispatcher, moe_enable_echo: bool):
     """Isolate dynamic dispatcher state before routing preprocess executes."""
+    if not moe_enable_echo:
+        return MoEDispatchMetadata(dispatcher, False)
+
     local = _copy_state(dispatcher)
     if hasattr(dispatcher, "_comm_manager"):
         manager = _copy_state(dispatcher._comm_manager)
@@ -109,7 +119,7 @@ def new_dispatch_metadata(dispatcher):
         local.shared_experts = _copy_state(dispatcher.shared_experts)
     if hasattr(local, "cuda_sync_point"):
         local.cuda_sync_point = "no_sync"
-    return MoEDispatchMetadata(local)
+    return MoEDispatchMetadata(local, True)
 
 
 class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):

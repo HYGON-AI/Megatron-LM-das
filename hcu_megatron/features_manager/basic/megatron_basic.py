@@ -96,12 +96,12 @@ class MegatronBasicFeature(AbstractFeature):
         from hcu_megatron.core.transformer.transformer_config import (
             mla_transformer_config_init_func,
             transformer_config_init_func,
-            transformer_config_post_init_wrapper,
+            TransformerConfig,
         )
 
         # Transformer config, add new params
         patch_manager.register_patch('megatron.core.transformer.transformer_config.TransformerConfig.__post_init__',
-                                    transformer_config_post_init_wrapper)
+                                    TransformerConfig.__post_init__)
         patch_manager.register_patch('megatron.core.transformer.transformer_config.TransformerConfig.__init__',
                                     transformer_config_init_func)
         patch_manager.register_patch('megatron.core.transformer.transformer_config.MLATransformerConfig.__init__',
