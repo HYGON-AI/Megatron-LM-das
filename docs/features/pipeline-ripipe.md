@@ -13,47 +13,52 @@ RiPipe通过智能的重计算策略来减少内存使用和提高训练效率�
 1. **recompute-in-advance**：提前重计算模式，通过提前执行重计算来减少流水线气泡
 2. **recompute-in-bubble**：气泡重计算模式，利用流水线中的气泡时间进行重计算
 
-## RiPipe功能兼容性限制
+## 流水线配置
 
-- `--recompute-in-bubble` 特性暂不兼容完全重计算uniform、完全重计算block、选择重计算、自适应选择重计算、swap-attention、no-align-grad-reduce和no-overlap-p2p-communication特性
-- `--recompute-in-bubble` 不兼容moe场景下的--moe-adaptive-recompute-activation、--moe-layer-recompute特性
-- `--recompute-in-advance` 特性暂不兼容完全重计算uniform、完全重计算block、选择重计算、自适应选择重计算、no-align-grad-reduce和no-overlap-p2p-communication特性
-- `--recompute-in-bubble`和`--recompute-in-advance`两者不可同时开启
+RiPipe 要求交错流水线并行，物理流水线并行度 PP 和每个 rank 的虚拟阶段数 VPP 均须大于 1。
+PP 不固定为 8。以下示例使用 PP4、VPP2，共 8 个虚拟阶段。实际 PP 还需满足设备数、模型切分和微批次约束。
 
+先设置 `--pipeline-model-parallel-size 4`，再从下表**选择一种**切分方式，最后选择一种重计算模式。
+不要同时指定 layout、每个 rank 的虚拟阶段数和每个虚拟阶段的层数。
 
-## RiPipe功能使用方法
+| 切分方式 | 模型层数 | 追加参数 |
+| --- | --- | --- |
+| 每个虚拟阶段 1 层 | 8 | `--num-layers-per-virtual-pipeline-stage 1` |
+| 显式 VPP | 8 | `--num-virtual-stages-per-pipeline-rank 2` |
+| 均匀 layout | 8 | `--pipeline-model-parallel-layout 'Et\|t\|t\|t\|t\|t\|t\|tL'` |
+| 非均匀 layout | 10 | `--pipeline-model-parallel-layout 'Ett\|t\|t\|t\|t\|t\|t\|ttL'` |
+| 显式 VPP，首个 rank 分配 4 层 | 10 | `--num-virtual-stages-per-pipeline-rank 2 --decoder-first-pipeline-num-layers 4` |
 
-### 1. --recompute-in-advance 配置示例
+旧示例中的 `--virtual-pipeline-model-parallel-size 2` 为显式 VPP 的别名，二者任选其一。
+使用 layout 时，`E`、`t`、`L` 分别表示嵌入、解码器层和损失层。请给 layout 加引号，避免 shell 将竖线解释为管道。
+例如 32 层模型使用 PP8、每个虚拟阶段 1 层时，Megatron 自动推导 VPP4。
 
-在训练脚本中添加以下参数：
+## 重计算模式
+
+### Advance
+
+按 block 策略对每个有解码器层的虚拟阶段选择首层，提前执行重计算。最后一个虚拟阶段紧接反向，不提前重算。
+`--recompute-num-layers 1` 指每个阶段的重算层数。使用 layout 或显式 VPP 时，阶段内可有多层，其余层正常保留激活。
+如果直接指定 `--num-layers-per-virtual-pipeline-stage`，Advance 要求该值为 1。
 
 ```bash
-# 提前重计算模式
---schedule-method=ripipe
---recompute-in-advance
+--schedule-method ripipe --recompute-in-advance \
+--recompute-granularity full --recompute-method block \
 --recompute-num-layers 1
-
-# 必需的流水线配置
---pipeline-model-parallel-size 8
---virtual-pipeline-model-parallel-size 8  # 或其他值
---num-layers-per-virtual-pipeline-stage 1
-
-# 必需的重计算配置
---recompute-granularity full
---recompute-method block
---recompute-modules mlp
 ```
 
-### 2. --recompute-in-bubble 配置示例
+### Bubble
+
+只在调度器选中的微批次上对本地解码器层执行重算。非均匀切分按各阶段实际层数执行。
+不要额外传入常规重计算参数，包括 `--recompute-method block` 和 `--recompute-num-layers`。
+
 ```bash
-# 气泡重计算模式
---schedule-method=ripipe
---recompute-in-bubble
-
-# 必需的流水线配置
---pipeline-model-parallel-size 8
---virtual-pipeline-model-parallel-size 8  # 或其他值
---num-layers-per-virtual-pipeline-stage 1
-
-# 不打开重计算
+--schedule-method ripipe --recompute-in-bubble
 ```
+
+## 兼容性限制
+
+- 两种模式互斥，均要求启用 P2P 通信重叠和梯度归约对齐。
+- 两种模式均不兼容 uniform、选择性重计算和自适应选择性重计算。
+- Bubble 还不兼容 swap-attention、MoE 自适应激活重计算和 MoE 整层重计算。
+- 如需普通 block 重计算，移除 `--schedule-method ripipe` 和 RiPipe 模式开关，保留常规 full/block 参数。

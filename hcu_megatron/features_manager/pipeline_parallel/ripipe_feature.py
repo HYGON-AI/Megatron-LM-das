@@ -5,6 +5,44 @@ from argparse import ArgumentParser
 from ..feature import AbstractFeature
 
 
+def _bubble_layer_limit(args):
+    """Return a block checkpoint limit covering every local decoder layer.
+
+    The block loop visits only layers present in the current chunk. Using the
+    largest chunk as a shared limit also handles short and empty stages.
+    """
+    pp = args.pipeline_model_parallel_size
+    per_rank = getattr(args, 'enable_recompute_layers_per_pp_rank', False)
+    layout = getattr(args, 'pipeline_model_parallel_layout', None)
+    if layout is not None:
+        from megatron.core.transformer.enums import LayerType
+        from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
+
+        if not isinstance(layout, PipelineParallelLayerLayout):
+            layout = PipelineParallelLayerLayout(layout, pp)
+        reduce_rank = sum if per_rank else max
+        return max(
+            reduce_rank(chunk.count(LayerType.decoder) for chunk in rank)
+            for rank in layout.layout
+        )
+
+    layers = getattr(args, 'num_layers_per_virtual_pipeline_stage', None)
+    if layers is not None and not per_rank:
+        return layers
+
+    # Explicit VPP may assign different layer counts to the first/last ranks.
+    rank_layers = [
+        n for n in (args.decoder_first_pipeline_num_layers, args.decoder_last_pipeline_num_layers)
+        if n is not None
+    ]
+    total = args.num_layers + int(args.account_for_embedding_in_pipeline_split) + int(
+        args.account_for_loss_in_pipeline_split
+    )
+    if pp > len(rank_layers):
+        rank_layers.append((total - sum(rank_layers)) // (pp - len(rank_layers)))
+    return max(rank_layers) if per_rank else max(rank_layers) // args.virtual_pipeline_model_parallel_size
+
+
 class RiPipeFeature(AbstractFeature):
 
     def __init__(self):
@@ -12,10 +50,15 @@ class RiPipeFeature(AbstractFeature):
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title='ripipe')
+        # Accept the spelling used in older RiPipe examples. Megatron must
+        # derive virtual_pipeline_model_parallel_size itself during validation.
+        group.add_argument('--virtual-pipeline-model-parallel-size', type=int,
+                           dest='num_virtual_stages_per_pipeline_rank',
+                           help='Alias for --num-virtual-stages-per-pipeline-rank.')
         group.add_argument('--recompute-in-bubble', action='store_true',
                            help='use bubble to do recompute to reduce memory')
         group.add_argument('--recompute-in-advance', action='store_true',
-                           help='Recompute before backward. Requires --num-layers-per-virtual-pipeline-stage 1 '
+                           help='Recompute before backward. Requires interleaved pipeline parallelism '
                                 'and full/block recomputation.')
 
     def pre_validate_args(self, args):
@@ -33,6 +76,12 @@ class RiPipeFeature(AbstractFeature):
             getattr(args, 'recompute_in_bubble', False) or getattr(args, 'recompute_in_advance', False)
         ):
             raise ValueError("Choose --recompute-in-bubble or --recompute-in-advance for RiPipe")
+
+        # Megatron resolves all three mutually exclusive VPP options before this hook.
+        if args.schedule_method == "ripipe":
+            vpp = getattr(args, 'virtual_pipeline_model_parallel_size', None)
+            if args.pipeline_model_parallel_size <= 1 or not vpp or vpp <= 1:
+                raise ValueError("RiPipe requires interleaved pipeline parallelism (PP > 1 and VPP > 1)")
 
         # Feature-specific validation and argument adjustments.
         if getattr(args, 'recompute_in_advance', False):
@@ -53,17 +102,14 @@ class RiPipeFeature(AbstractFeature):
                 incompatible_str = ", ".join(incompatible_features_for_advance)
                 raise AssertionError(f'--recompute-in-advance is not compatible with {incompatible_str}')
             
-            if getattr(args, 'pipeline_model_parallel_size', 1) <= 1:
-                raise ValueError('--recompute-in-advance requires pipeline parallelism with interleaving')
             layers_per_stage = getattr(args, 'num_layers_per_virtual_pipeline_stage', None)
-            if layers_per_stage != 1:
+            if layers_per_stage is not None and layers_per_stage != 1:
                 raise ValueError(
                     '--recompute-in-advance requires --num-layers-per-virtual-pipeline-stage 1 '
-                    f'(got {layers_per_stage}). For ordinary block recomputation, remove '
-                    '--recompute-in-advance and --schedule-method ripipe.'
+                    'when specifying the layer count directly.'
                 )
-            if not getattr(args, 'recompute_num_layers', None):
-                raise AssertionError('Set --recompute-num-layers 1 to enable --recompute-in-advance')
+            if getattr(args, 'recompute_num_layers', None) != 1:
+                raise ValueError('Set --recompute-num-layers 1 to enable --recompute-in-advance')
             # Ensure recompute_granularity is set to "full" for riPipe to work properly
             args.recompute_granularity = "full"
             args.recompute_method = "block"
@@ -104,17 +150,12 @@ class RiPipeFeature(AbstractFeature):
             # Feature-specific validation.
             if getattr(args, 'recompute_num_layers', None):
                 raise AssertionError('recompute_num_layers must be None or 0 when using recompute_in_bubble')
-            if getattr(args, 'pipeline_model_parallel_size', 1) <= 1 or getattr(args, 'num_layers_per_virtual_pipeline_stage', None) is None:
-                raise AssertionError('recompute_in_bubble only support pipelining with interleaving')
             if not getattr(args, 'prefetch', False):
                 # Following is a trick to realize bubble recomputation. We first enable all recomputation,
                 # and then disable recomputation for all layers except the ones chosen for bubble recomputation.
                 args.recompute_granularity = "full"
                 args.recompute_method = "block"
-            if getattr(args, 'enable_recompute_layers_per_pp_rank', False):
-                args.recompute_num_layers = args.num_layers // args.pipeline_model_parallel_size
-            else:
-                args.recompute_num_layers = args.num_layers_per_virtual_pipeline_stage
+            args.recompute_num_layers = _bubble_layer_limit(args)
             # Ensure recompute_modules includes 'mlp' for riPipe to work properly
             if getattr(args, 'recompute_modules', None) is None:
                 args.recompute_modules = ['mlp']
