@@ -60,5 +60,6 @@ PP 不固定为 8。以下示例使用 PP4、VPP2，共 8 个虚拟阶段。实�
 
 - 两种模式互斥，均要求启用 P2P 通信重叠和梯度归约对齐。
 - 两种模式均不兼容 uniform、选择性重计算和自适应选择性重计算。
-- Bubble 还不兼容 swap-attention、MoE 自适应激活重计算和 MoE 整层重计算。
+- 两种模式均不支持 FP8/FP4 的 Transformer Engine 检查点路径、swap-attention、分布式保存激活和 MoE 专家并行通信重叠。这些组合在启动时会报错。
+- Bubble 还不兼容 MoE 自适应激活重计算和 MoE 整层重计算。微批次数较少时，调度器可能找不到适合重算的微批，此时不会节省激活显存。
 - 如需普通 block 重计算，移除 `--schedule-method ripipe` 和 RiPipe 模式开关，保留常规 full/block 参数。

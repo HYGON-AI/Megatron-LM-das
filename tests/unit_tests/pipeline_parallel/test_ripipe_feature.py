@@ -104,3 +104,124 @@ def test_block_direct_layer_receives_micro_sp_idx(monkeypatch):
     checkpoint.assert_called_once()
     # The tensor stub returns its input list on both execution paths.
     assert block.layers[0].indices == block.layers[1].indices == [[3]]
+
+
+@pytest.mark.parametrize('schedule', ['vanilla', 'dualpipev', 'seq1f1b', 'interleaved_seq1f1b', 'zb_h1'])
+def test_disabled_ripipe_is_inert(schedule):
+    from unittest.mock import Mock
+
+    feature = RiPipeFeature()
+    args = Namespace(schedule_method=schedule, recompute_method='block', recompute_num_layers=2)
+    before = vars(args).copy()
+    patches = Mock()
+    feature.register_patches(patches, args)
+    feature.validate_args(args)
+    assert before == vars(args)
+    patches.register_patch.assert_not_called()
+
+
+def test_failed_schedule_releases_state(monkeypatch):
+    from contextlib import contextmanager
+
+    from hcu_megatron.core.pipeline_parallel import ripipe_schedules as ri
+    from hcu_megatron.core.tensor_parallel.checkpoint_manager import PipelineCheckpointManager
+
+    config = Namespace(grad_sync_func='grad', param_sync_func='param')
+    manager = PipelineCheckpointManager(2)
+    monkeypatch.setattr(PipelineCheckpointManager, 'instance', manager)
+    monkeypatch.setattr(ri, 'get_model_config', lambda model: config)
+    rank = ri.parallel_state.get_virtual_pipeline_model_parallel_rank()
+    active = []
+
+    @contextmanager
+    def no_sync():
+        active.append(True)
+        try:
+            yield
+        finally:
+            active.pop()
+
+    def fail(*args):
+        args[-1].enter_context(no_sync())
+        config.grad_sync_func = config.param_sync_func = None
+        ri.parallel_state.set_virtual_pipeline_model_parallel_rank(1)
+        manager.open_ri_pipe = manager.do_pre_recompute = True
+        manager.disable_recompute()
+        manager.add_recompute(lambda: None)
+        manager.batch_fin(0)
+        manager.add_recompute(lambda: None)
+        raise RuntimeError('failed step')
+
+    monkeypatch.setattr(ri, '_run_ripipe', fail)
+    with pytest.raises(RuntimeError, match='failed step'):
+        ri.forward_backward_ripipe_pipelining(
+            forward_step_func=None, model=[None, None], data_iterator=[None, None],
+            num_microbatches=8, seq_length=16, micro_batch_size=1
+        )
+    assert not active and not manager.open_ri_pipe and not manager.do_pre_recompute
+    assert manager.chunk_do_recompute and not manager.checkpoint_list and not any(manager.chunk_list)
+    assert ri.parallel_state.get_virtual_pipeline_model_parallel_rank() == rank
+    assert (config.grad_sync_func, config.param_sync_func) == ('grad', 'param')
+
+
+def test_checkpoint_replay_restores_rng_on_failure(monkeypatch):
+    import torch
+    from megatron.core.tensor_parallel import random as mcore_rng
+    from hcu_megatron.core.tensor_parallel import random as ri_rng
+    from hcu_megatron.core.tensor_parallel.checkpoint_manager import PipelineCheckpointManager
+
+    manager = PipelineCheckpointManager()
+    monkeypatch.setattr(PipelineCheckpointManager, 'instance', manager)
+    manager.open_ri_pipe = manager.do_pre_recompute = True
+    for mod in (ri_rng, mcore_rng):
+        monkeypatch.setattr(mod, '_get_all_rng_states', lambda: (torch.get_rng_state(),))
+        monkeypatch.setattr(mod, '_set_all_rng_states', torch.set_rng_state)
+
+    samples = []
+
+    def forward(x):
+        samples.append(torch.rand(1))
+        if len(samples) > 1:
+            raise RuntimeError('replay failure')
+        return x.square()
+
+    with torch.random.fork_rng(devices=[]):
+        ri_rng.checkpoint_wrapper(forward)(forward, False, torch.ones(1, requires_grad=True))
+        manager.batch_fin(0)
+        state = torch.get_rng_state()
+        with pytest.raises(RuntimeError, match='replay failure'):
+            manager.recompute_next(0)
+        assert torch.equal(state, torch.get_rng_state())
+        assert torch.equal(samples[0], samples[1])
+
+
+@pytest.mark.parametrize('option', ['fp8', 'fp4', 'swap_attention', 'distribute_saved_activations',
+                                    'overlap_moe_expert_parallel_comm'])
+@pytest.mark.parametrize('mode', ['bubble', 'advance'])
+def test_unsupported_checkpoint_paths_only_rejected_for_ripipe(mode, option):
+    args = _args(mode, **{option: True})
+    with pytest.raises(ValueError, match=option.replace('_', '-')):
+        RiPipeFeature().validate_args(args)
+    vanilla = Namespace(schedule_method='vanilla', **{option: True})
+    assert RiPipeFeature().validate_args(vanilla) is vanilla
+
+
+@pytest.mark.parametrize('schedule,bubble,advance', [
+    ('ripipe', True, True), ('ripipe', False, False),
+    ('vanilla', True, False), ('vanilla', False, True),
+])
+def test_invalid_ripipe_mode(schedule, bubble, advance):
+    with pytest.raises(ValueError):
+        RiPipeFeature().validate_args(_args('bubble', schedule_method=schedule,
+                                           recompute_in_bubble=bubble, recompute_in_advance=advance))
+
+
+def test_bubble_group_budget(monkeypatch):
+    from hcu_megatron.core.pipeline_parallel import ripipe_schedules as ri
+
+    monkeypatch.setattr(ri, 'get_args', lambda: Namespace(recompute_in_bubble=True))
+    monkeypatch.setattr(ri.parallel_state, 'get_pipeline_model_parallel_rank', lambda: 0)
+    # PP4/VPP2, 20 microbatches grouped by five; warmup has 6 + 5 slots.
+    counts = ri.get_ripipe_recompute_count_params(20, 2, 11, 5)
+    assert tuple(counts) == (2, 2, 1, 1)
+    assert tuple(ri.get_ripipe_recompute_count_params(4, 2, 8, 4)) == (0, 0, 0, 0)

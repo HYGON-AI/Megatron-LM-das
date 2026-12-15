@@ -69,6 +69,34 @@ def forward_backward_ripipe_pipelining(
 
     Returns dictionary with losses if the last stage, empty dict otherwise."""
 
+    config = get_model_config(model[0])
+    manager = get_pipeline_checkpoint_manager(num_of_chunks=len(model))
+    previous_rank = parallel_state.get_virtual_pipeline_model_parallel_rank()
+    sync_funcs = config.grad_sync_func, config.param_sync_func
+    try:
+        with contextlib.ExitStack() as no_sync_stack:
+            result = _run_ripipe(
+                forward_step_func, data_iterator, model, num_microbatches, seq_length,
+                micro_batch_size, decoder_seq_length, forward_only, collect_non_loss_data,
+                first_val_step, adjust_tensor_shapes_fn, p2p_communicator, pg_collection,
+                force_all_reduce, config, manager, no_sync_stack,
+            )
+        manager.iter_fin()
+        return result
+    except BaseException:
+        manager.reset()
+        raise
+    finally:
+        config.grad_sync_func, config.param_sync_func = sync_funcs
+        parallel_state.set_virtual_pipeline_model_parallel_rank(previous_rank)
+
+
+def _run_ripipe(
+    forward_step_func, data_iterator, model, num_microbatches, seq_length,
+    micro_batch_size, decoder_seq_length, forward_only, collect_non_loss_data,
+    first_val_step, adjust_tensor_shapes_fn, p2p_communicator, pg_collection,
+    force_all_reduce, config, pipeline_checkpoint_manager, no_sync_stack,
+):
     # Convention used in this function:
     # num_microbatches for number of microbatches per pipeline stage;
     # num_model_chunks for virtual pipeline size;
@@ -78,7 +106,6 @@ def forward_backward_ripipe_pipelining(
     # model_chunk_id in [0, num_model_chunks)
     # virtual_microbatch_id in [0, total_num_microbatches)
 
-    config = get_model_config(model[0])
     if p2p_communicator is None and pg_collection is None:
         p2p_communicator = P2PCommunicator(
             pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
@@ -149,7 +176,6 @@ def forward_backward_ripipe_pipelining(
         raise ValueError("RiPipe requires exactly one recompute mode")
     if config.overlap_moe_expert_parallel_comm:
         raise ValueError("RiPipe requires the conventional interleaved schedule")
-    pipeline_checkpoint_manager = get_pipeline_checkpoint_manager(num_of_chunks=len(model))
     pipeline_checkpoint_manager.open_ri_pipe = not forward_only
     pipeline_checkpoint_manager.do_pre_recompute = not forward_only
 
@@ -165,18 +191,7 @@ def forward_backward_ripipe_pipelining(
 
     # Disable async grad reductions
     no_sync_func = config.no_sync_func
-    if isinstance(no_sync_func, list):
-
-        def multi_no_sync():
-            stack = contextlib.ExitStack()
-            for model_chunk_no_sync_func in config.no_sync_func:
-                stack.enter_context(model_chunk_no_sync_func())
-            return stack
-
-        no_sync_func = multi_no_sync
-    if no_sync_func is None:
-        no_sync_func = contextlib.nullcontext
-    no_sync_context = None
+    no_sync_active = False
 
     if config.grad_sync_func is not None and not isinstance(config.grad_sync_func, list):
         config.grad_sync_func = [config.grad_sync_func for _ in model]
@@ -184,26 +199,22 @@ def forward_backward_ripipe_pipelining(
     if config.param_sync_func is not None and not isinstance(config.param_sync_func, list):
         config.param_sync_func = [config.param_sync_func for _ in model]
 
-    # Disable config.grad_sync_func and config.param_sync_func if only running forward passes.
-    # They will be re-enabled at the end of this function.
-    grad_sync_func, param_sync_func = None, None
     if forward_only:
-        grad_sync_func, param_sync_func = config.grad_sync_func, config.param_sync_func
         config.grad_sync_func, config.param_sync_func = None, None
 
     def disable_grad_sync():
-        """Disable asynchronous grad reductions"""
-        nonlocal no_sync_context
-        if no_sync_context is None:
-            no_sync_context = no_sync_func()
-            no_sync_context.__enter__()
+        nonlocal no_sync_active
+        if not forward_only and no_sync_func is not None and not no_sync_active:
+            funcs = no_sync_func if isinstance(no_sync_func, list) else [no_sync_func]
+            for func in funcs:
+                no_sync_stack.enter_context(func())
+            no_sync_active = True
 
     def enable_grad_sync():
-        """Enable asynchronous grad reductions"""
-        nonlocal no_sync_context
-        if no_sync_context is not None:
-            no_sync_context.__exit__(None, None, None)
-            no_sync_context = None
+        nonlocal no_sync_active
+        if no_sync_active:
+            no_sync_stack.close()
+            no_sync_active = False
 
     disable_grad_sync()
 
@@ -321,31 +332,17 @@ def forward_backward_ripipe_pipelining(
         microbatch_id_in_model_chunk = microbatch_id_table[iteration_id]
         return microbatch_id_in_model_chunk
 
-    def get_chunk_batch_id(microbatch_id, forward):
-        """ripipe related, needed by recompute_in_bubble function."""
-        microbatch_id_in_group = microbatch_id % (pipeline_parallel_size * num_model_chunks)
-        model_chunk_id = microbatch_id_in_group // pipeline_parallel_size
-        if not forward:
-            model_chunk_id = num_model_chunks - model_chunk_id - 1
-        group_id = microbatch_id // (pipeline_parallel_size * num_model_chunks)
-        intra_chunk_batch_id = (microbatch_id_in_group % pipeline_parallel_size)
-        return group_id, intra_chunk_batch_id, model_chunk_id
-
+    group_size = config.microbatch_group_size_per_vp_stage
 
     def should_recompute(fk):
-        """ripipe related, needed by recompute_in_bubble function, used to determine
-        whether a mircobatch needs to be recomputed in the 1f1b stage."""
-        gid, intro_group_bid, chunk_id = get_chunk_batch_id(fk, forward=True)
-        # Only chunk zero holds activations across the entire pipeline round trip.
-        if chunk_id != 0 or gid < 2:
+        """Select chunk zero using the schedule, including a shorter final group."""
+        gid, position = divmod(microbatch_id_table[fk], group_size)
+        if model_chunk_id_table[fk] != 0 or gid < 2:
             return False
-        elif gid < 2 + num_microbatches_recompute_steady_groups:
-            if intro_group_bid >= (1 + 2 * pipeline_parallel_rank):
-                return True
-        else:
-            if intro_group_bid >= pipeline_parallel_size - num_microbatches_recompute_tail:
-                return True
-        return False
+        if gid < 2 + num_microbatches_recompute_steady_groups:
+            return position >= 1 + 2 * pipeline_parallel_rank
+        size = min(group_size, num_microbatches - gid * group_size)
+        return position >= size - num_microbatches_recompute_tail
 
     def num_released_microbatches(virtual_microbatch_id, model_chunk_id):
         """Helper method to count number of released (i.e. popped from input_tensors)
@@ -492,7 +489,7 @@ def forward_backward_ripipe_pipelining(
             # The last virtual stage immediately runs backward without waiting for a peer.
             pipeline_checkpoint_manager.disable_recompute()
         elif args.recompute_in_bubble and not forward_only:
-            if virtual_microbatch_id < pipeline_parallel_size * num_model_chunks:
+            if virtual_microbatch_id < group_size * num_model_chunks:
                 pipeline_checkpoint_manager.disable_recompute()
             elif num_microbatches_recompute_forward > 0:
                 num_microbatches_recompute_forward -= 1
@@ -678,10 +675,14 @@ def forward_backward_ripipe_pipelining(
     pp_group = p2p_communicator.pp_group
 
     # ripipe related, calculate the variables needed by the recompute_in_bubble function
-    num_microbatches_recompute, num_microbatches_recompute_forward, num_microbatches_recompute_steady_groups, \
-        num_microbatches_recompute_tail = get_ripipe_recompute_count_params(num_microbatches,
-                                                                            num_model_chunks,
-                                                                            num_warmup_microbatches)
+    (
+        num_microbatches_recompute,
+        num_microbatches_recompute_forward,
+        num_microbatches_recompute_steady_groups,
+        num_microbatches_recompute_tail,
+    ) = get_ripipe_recompute_count_params(
+        num_microbatches, num_model_chunks, num_warmup_microbatches, group_size
+    )
 
     # Run warmup forward passes.
     nvtx_range_push(suffix="warmup")
@@ -1243,10 +1244,6 @@ def forward_backward_ripipe_pipelining(
             force_all_reduce=force_all_reduce,
         )
 
-    # Restore config.grad_sync_func and config.param_sync_func.
-    if forward_only:
-        config.grad_sync_func, config.param_sync_func = grad_sync_func, param_sync_func
-
     if config.timers is not None:
         config.timers('forward-backward').stop()
 
@@ -1258,35 +1255,29 @@ def forward_backward_ripipe_pipelining(
         create_cudagraphs()
     nvtx_range_pop(suffix="misc")
 
-    # Apply RI-PIPE specific logic during the execution
-    # This includes managing recompute scheduling based on the checkpoint manager
-    if args.recompute_in_bubble or args.recompute_in_advance:
-        # Check that all recompute operations are completed at the end of iteration
-        pipeline_checkpoint_manager.iter_fin()
-    
     return forward_data_store
 
 
-def get_ripipe_recompute_count_params(num_microbatches, num_model_chunks, num_warmup_microbatches):
+def get_ripipe_recompute_count_params(num_microbatches, num_model_chunks, num_warmup_microbatches, group_size):
     """ripipe related, calculate the variables needed by the recompute_in_bubble function"""
     args = get_args()
-    pipeline_parallel_size = parallel_state.get_pipeline_model_parallel_world_size()
+    num_groups = (num_microbatches + group_size - 1) // group_size
     pipeline_parallel_rank = parallel_state.get_pipeline_model_parallel_rank()
     num_microbatches_recompute_steady_groups = 0
     num_microbatches_recompute_tail = 0
     num_microbatches_recompute = 0
     num_microbatches_recompute_forward = 0
-    if args.recompute_in_bubble and num_microbatches // pipeline_parallel_size > 1:
-        num_microbatches_recompute = num_warmup_microbatches + 1 - num_model_chunks * pipeline_parallel_size
+    if args.recompute_in_bubble and num_groups > 1:
+        num_microbatches_recompute = num_warmup_microbatches + 1 - num_model_chunks * group_size
         if num_microbatches_recompute < 0:
             num_microbatches_recompute = 0
 
         num_microbatches_recompute_forward = num_microbatches_recompute
-        if num_microbatches_recompute > 0 and num_microbatches // pipeline_parallel_size >= 3:
-            num_microbatches_recompute_steady_groups = (num_microbatches // pipeline_parallel_size) - 3
+        if num_microbatches_recompute > 0 and num_groups >= 3:
+            num_microbatches_recompute_steady_groups = num_groups - 3
             num_microbatches_recompute_tail = 2 + 2 * pipeline_parallel_rank
             if num_microbatches_recompute_steady_groups == 0:
-                if num_microbatches_recompute_tail >= pipeline_parallel_size - 1 - 2 * pipeline_parallel_rank:
+                if num_microbatches_recompute_tail >= group_size - 1 - 2 * pipeline_parallel_rank:
                     num_microbatches_recompute_tail = 0
                     num_microbatches_recompute_steady_groups = 1
             else:

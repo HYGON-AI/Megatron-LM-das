@@ -26,8 +26,13 @@ class PipelineCheckpointManager:
                 if len(layer_list_for_batch) != 0:
                     raise RuntimeError(
                         f"{torch.distributed.get_rank()} batch recompute list is not empty, got {layer_list_for_batch[0]} in index 0")
-            batch_list_for_chunk.clear()
-        
+        self.reset()
+
+    def reset(self):
+        """Release pending callbacks, including references held by a failed step."""
+        self.checkpoint_list.clear()
+        for batches in self.chunk_list:
+            batches.clear()
         self.open_ri_pipe = False
         self.do_pre_recompute = False
         self.chunk_do_recompute = True
