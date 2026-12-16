@@ -38,14 +38,9 @@ esac
 # docker/Dockerfile (das-install) or requirements/requirements.txt.
 case "${feature}" in
     kda)
-        # No vendor patch: upstream KDA runs on the FLA Triton kernels, which
-        # the HIP patches do not touch. Assert the exact symbols the megatron
-        # import guards look for, not just `import fla`: a version without the
-        # KDA ops sets HAVE_FLA_KDA=False and every test skips.
-        # Upstream pins flash-linear-attention==0.5.1; the image ships 0.5.2.
-        patches=""
+        patches="kda"
         required_checks=(
-            "fla.ops.kda.chunk_kda:from fla.ops.kda import chunk_kda"
+            "flash_train.torch.chunk_kda:from flash_train.torch import chunk_kda"
             "fla.modules.fused_norm_gate:from fla.modules.fused_norm_gate import rms_norm_gated"
             "fla.modules.convolution:from fla.modules.convolution import causal_conv1d"
             "fla.modules.l2norm:from fla.modules.l2norm import l2norm"
@@ -58,12 +53,14 @@ case "${feature}" in
         ;;
     dsa)
         patches="dsa"
-        # flash_mla is required even on HCU: the patch redirects the sparse
-        # forward to hip_dsa but leaves _ensure_flash_mla() in place, and
-        # core/utils.py still probes flash_mla when validating the backend.
+        # The HIP DSA kernels ship inside flash_train.torch. flash_mla is still
+        # required: the patch only redirects the ROCm branch and leaves
+        # _ensure_flash_mla() / the core/utils.py probe in place for the
+        # non-ROCm path.
         required_checks=(
-            "hip_dsa:import hip_dsa"
-            "hip_dsa.DSA:from hip_dsa import DSA"
+            "flash_train.torch:import flash_train.torch"
+            "flash_train.torch.DSA:from flash_train.torch import DSA"
+            "flash_train.torch.sparse_attn_forward:from flash_train.torch import sparse_attn_forward"
             "flash_mla:from flash_mla import flash_mla_sparse_fwd"
             "tilelang:import tilelang"
         )
@@ -89,8 +86,11 @@ case "${feature}" in
     mhc)
         patches="mhc"
         required_checks=(
-            "fused_mhc:import fused_mhc"
-            "fused_mhc.FusedSinkhorn:from fused_mhc import FusedSinkhorn"
+            "flash_train.torch:import flash_train.torch"
+            "FusedSinkhorn:from flash_train.torch import FusedSinkhorn"
+            "FusedHAggregate:from flash_train.torch import FusedHAggregate"
+            "FusedHPostBDA:from flash_train.torch import FusedHPostBDA"
+            "FusedProjRmsComputeH:from flash_train.torch import FusedProjRmsComputeH"
         )
         tests=(
             tests/unit_tests/fusions/test_fused_mhc_kernels.py
