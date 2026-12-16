@@ -29,10 +29,6 @@ Supports LLM pre-training, LLM SFT, and VLM SFT.
 
 See [docs/getting-started.md](./docs/getting-started.md) for detailed usage.
 
-For interleaved pipeline training, see [RiPipe recomputation](./docs/features/pipeline-ripipe.md)
-for Bubble and Advance examples with uniform or uneven layouts. PP=8 is an example.
-Choose one partitioning option: layers per virtual stage, virtual stages per rank, or a custom layout.
-
 ## Upstream Attribution
 
 This repository is based on the following fixed upstream baseline:
