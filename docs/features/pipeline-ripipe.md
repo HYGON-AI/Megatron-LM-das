@@ -1,17 +1,9 @@
+# RiPipe 独立重计算调度（Recompute Independent Pipelining）
 
-# 重计算流水线独立调度RiPipe（Recompute independent Pipelining）
-## RiPipe功能是什么？
+常规激活重计算由反向传播触发，需要等待下游阶段返回梯度。重计算本身只依赖前向输入。RiPipe 利用 PyTorch 的 `saved_tensors_hooks` 将重计算与反向传播分开调度，在等待梯度时提前执行重计算。
 
-在目前的流水线调度中，重计算由反向计算触发，与反向计算绑定在一起调度，意味着重计算需要等待下一个stage返回梯度才可以开始计算。然而重计算并不需要用到反向计算的梯度，这导致bubble的增多和性能的下降。RiPipe是一个在标准的交错式流水线并行基础上优化的深度学习训练调度器。在未开启重计算的模式中，它通过流水线bubble中“偷跑”重计算任务，在极小的性能开销代价下带来减少显存节省。在开启重计算的模式中，它通过提前执行重计算任务，来减少流水线气泡，带来性能提升。
-
-
-## RiPipe功能实现原理
-为了将重计算和反向计算独立调度，需要将重计算的调度修改为由调度器主动触发，并修改调度器，将重计算作为一个调度单元加入到调度器中，这使我们获得了自由地插入或去除部分重计算的能力，进而可以在内存和性能方面做出优化。通过torch的saved_tensors_hooks实现一种新的重计算方法，在反向计算前合适的时机主动触发或者直接去除部分重计算，从而实现对内存或性能的优化。
-
-RiPipe通过智能的重计算策略来减少内存使用和提高训练效率。该功能包含两种主要模式：
-
-1. **recompute-in-advance**：提前重计算模式，通过提前执行重计算来减少流水线气泡
-2. **recompute-in-bubble**：气泡重计算模式，利用流水线中的气泡时间进行重计算
+- **Bubble** 在选定的微批次上重算，减少需要保留的激活，适用于原本未开启重计算的训练。
+- **Advance** 提前执行 block 重计算，缩短反向传播的等待时间。
 
 ## 流水线配置
 
@@ -37,7 +29,8 @@ PP 不固定为 8。以下示例使用 PP4、VPP2，共 8 个虚拟阶段。实�
 
 ### Advance
 
-按 block 策略对每个有解码器层的虚拟阶段选择首层，提前执行重计算。最后一个虚拟阶段紧接反向，不提前重算。
+除最后一个虚拟阶段外，Advance 按 block 策略提前重算各虚拟阶段的首个解码器层。
+最后一个 PP rank 的最后一个虚拟阶段在前向后紧接反向，因此关闭重计算并保留激活。与普通 block 相比，这会减少重算量，也可能提高末卡的显存峰值。
 `--recompute-num-layers 1` 指每个阶段的重算层数。使用 layout 或显式 VPP 时，阶段内可有多层，其余层正常保留激活。
 如果直接指定 `--num-layers-per-virtual-pipeline-stage`，Advance 要求该值为 1。
 
@@ -58,8 +51,17 @@ PP 不固定为 8。以下示例使用 PP4、VPP2，共 8 个虚拟阶段。实�
 
 ## 兼容性限制
 
-- 两种模式互斥，均要求启用 P2P 通信重叠和梯度归约对齐。
-- 两种模式均不兼容 uniform、选择性重计算和自适应选择性重计算。
-- 两种模式均不支持 FP8/FP4 的 Transformer Engine 检查点路径、swap-attention、分布式保存激活和 MoE 专家并行通信重叠。这些组合在启动时会报错。
-- Bubble 还不兼容 MoE 自适应激活重计算和 MoE 整层重计算。微批次数较少时，调度器可能找不到适合重算的微批，此时不会节省激活显存。
-- 如需普通 block 重计算，移除 `--schedule-method ripipe` 和 RiPipe 模式开关，保留常规 full/block 参数。
+Bubble 和 Advance 互斥，对完全重计算（`full/block`）的配置要求不同。
+
+| 模式 | `full/block` 配置要求 |
+| --- | --- |
+| Bubble | RiPipe 内部配置 block 重计算并选择微批次。不要额外指定 `--recompute-method block` 或 `--recompute-num-layers`。 |
+| Advance | 依赖 block 重计算，使用 `--recompute-granularity full --recompute-method block --recompute-num-layers 1`。 |
+
+两种模式均有以下限制。
+
+- 不支持完全重计算 `uniform` 和选择性重计算（`selective`）。当前版本未提供独立的自适应选择性重计算开关。
+- 必须启用梯度归约对齐和 P2P 通信重叠，不能指定 `--no-align-grad-reduce` 或 `--no-overlap-p2p-communication`。
+- 不支持 FP8/FP4 的 Transformer Engine 检查点路径、分布式保存激活、swap-attention 和 MoE 专家并行通信重叠。
+
+Bubble 还不支持 MoE 自适应激活重计算和 MoE 整层重计算。微批次数较少时，调度器可能找不到适合重算的微批，此时不会节省激活显存。

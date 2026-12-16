@@ -47,6 +47,29 @@ def test_ripipe_partition(mode, options, limit):
     assert args.num_layers_per_virtual_pipeline_stage == options.get('num_layers_per_virtual_pipeline_stage')
 
 
+@pytest.mark.parametrize('mode', ['bubble', 'advance'])
+@pytest.mark.parametrize('modules', [None, [], ['core_attn'], ['mlp']])
+def test_full_recompute_preserves_module_selection(mode, modules):
+    expected = None if modules is None else modules.copy()
+    args = RiPipeFeature().validate_args(_args(mode, recompute_modules=modules))
+    assert args.recompute_modules == expected
+    assert modules == expected
+
+
+@pytest.mark.parametrize('mode', ['bubble', 'advance'])
+def test_ripipe_rejects_selective_recompute(mode):
+    with pytest.raises(AssertionError, match='selective recompute'):
+        RiPipeFeature().validate_args(_args(mode, recompute_granularity='selective'))
+
+
+def test_only_advance_accepts_explicit_block_recompute():
+    options = dict(recompute_granularity='full', recompute_method='block')
+    with pytest.raises(AssertionError, match='block recompute'):
+        RiPipeFeature().validate_args(_args('bubble', **options))
+    args = RiPipeFeature().validate_args(_args('advance', **options))
+    assert args.recompute_method == 'block' and args.recompute_num_layers == 1
+
+
 def test_bubble_rank_limit():
     args = _args('bubble', pipeline_model_parallel_layout='Ett|t|t|t|tt|t|t|tL',
                  num_layers=10, enable_recompute_layers_per_pp_rank=True)

@@ -93,8 +93,6 @@ class RiPipeFeature(AbstractFeature):
                 incompatible_features_for_advance.append("uniform recompute")
             if getattr(args, 'recompute_granularity', None) == 'selective':
                 incompatible_features_for_advance.append("selective recompute")
-            if getattr(args, 'adaptive_selective_recompute', False):
-                incompatible_features_for_advance.append("adaptive selective recompute")
             if not getattr(args, 'align_grad_reduce', True):
                 incompatible_features_for_advance.append("no-align-grad-reduce")
             if not getattr(args, 'overlap_p2p_comm', True):
@@ -115,11 +113,6 @@ class RiPipeFeature(AbstractFeature):
             # Ensure recompute_granularity is set to "full" for riPipe to work properly
             args.recompute_granularity = "full"
             args.recompute_method = "block"
-            # Ensure recompute_modules includes 'mlp' for riPipe to work properly
-            if getattr(args, 'recompute_modules', None) is None:
-                args.recompute_modules = ['mlp']
-            elif 'mlp' not in args.recompute_modules:
-                args.recompute_modules.append('mlp')
             
         if getattr(args, 'recompute_in_bubble', False):
             # Check incompatible features.
@@ -130,8 +123,6 @@ class RiPipeFeature(AbstractFeature):
                 incompatible_features_for_bubble.append("block recompute")
             if getattr(args, 'recompute_granularity', None) == 'selective':
                 incompatible_features_for_bubble.append("selective recompute")
-            if getattr(args, 'adaptive_selective_recompute', False):
-                incompatible_features_for_bubble.append("adaptive selective recompute")
             if not getattr(args, 'align_grad_reduce', True):
                 incompatible_features_for_bubble.append("no-align-grad-reduce")
             if not getattr(args, 'overlap_p2p_comm', True):
@@ -156,11 +147,6 @@ class RiPipeFeature(AbstractFeature):
                 args.recompute_granularity = "full"
                 args.recompute_method = "block"
             args.recompute_num_layers = _bubble_layer_limit(args)
-            # Ensure recompute_modules includes 'mlp' for riPipe to work properly
-            if getattr(args, 'recompute_modules', None) is None:
-                args.recompute_modules = ['mlp']
-            elif 'mlp' not in args.recompute_modules:
-                args.recompute_modules.append('mlp')
 
         return args
 
