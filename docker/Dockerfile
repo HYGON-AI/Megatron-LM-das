@@ -175,12 +175,10 @@ RUN : "${RESOURCE_SERVER_URL:?RESOURCE_SERVER_URL build argument is required}" &
 # 当前系统(按 /etc/os-release 识别)构建日期最新的 x86_64 blas cut 包, 解压后 cp -a 覆盖
 # /opt/dtk 下同名文件, 并在 /opt/dtk/blas_cut.info 记录本次安装的版本。
 # 放在编译类步骤(rccl-tests)之前, 保证构建期链接到的是打过补丁的 dtk 库。
-# 脚本内部依赖 curl, 本层先装; --keep: 保留下载的安装包到 /opt/blas_cut(默认装完即删)
-RUN apt-get update -y && \
-    apt-get install -y curl ca-certificates && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/* && \
-    wget -q "http://10.16.1.201:8000/Jenkins/CI_scripts/dtk_blas_cut_installer.sh" -O /tmp/dtk_blas_cut_installer.sh && \
+# --keep: 保留下载的安装包到 /opt/blas_cut(默认装完即删)
+RUN curl -fsSL --retry 3 --retry-delay 2 \
+        "http://10.16.1.201:8000/Jenkins/CI_scripts/dtk_blas_cut_installer.sh" \
+        -o /tmp/dtk_blas_cut_installer.sh && \
     mkdir -p /opt/blas_cut && cd /opt/blas_cut && \
     bash /tmp/dtk_blas_cut_installer.sh --keep && \
     rm -f /tmp/dtk_blas_cut_installer.sh
