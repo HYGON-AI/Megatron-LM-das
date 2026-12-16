@@ -1,0 +1,28 @@
+# HCU (HIP) KDA kernel backend for Megatron-LM.
+#
+# Source: on ROCm only, takes chunk_kda from flash_train.torch; the non-ROCm
+# branch keeps the upstream FLA import verbatim. Everything else KDA needs
+# (rms_norm_gated, causal_conv1d, l2norm, chunk_gated_delta_rule) still comes
+# from FLA.
+#
+# Rebased from Megatron-bridge-das examples_hcu/commom_patch/flash_train.patch
+# (authored against submodule pin ba495158226981dec4c5d79d8b7f02c3b981fdc7).
+# Base commit: 14bce645981cac4303263a9d92d1ac9987185556
+# Paths are repo-relative, so a plain `git apply` works in a Megatron-LM checkout.
+#
+diff --git a/megatron/core/ssm/gated_delta_net/kda.py b/megatron/core/ssm/gated_delta_net/kda.py
+index 123d7bd..c0bbfd1 100644
+--- a/megatron/core/ssm/gated_delta_net/kda.py
++++ b/megatron/core/ssm/gated_delta_net/kda.py
+@@ -35,7 +35,10 @@ from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx
+ 
+ try:
+     from fla.modules.fused_norm_gate import rms_norm_gated
+-    from fla.ops.kda import chunk_kda
++    if torch.version.hip is not None:
++        from flash_train.torch import chunk_kda
++    else:
++        from fla.ops.kda import chunk_kda
+ 
+     # KDA also relies on the shared FLA convolution, normalization, and CP helpers.
+     HAVE_FLA_KDA = HAVE_FLA
