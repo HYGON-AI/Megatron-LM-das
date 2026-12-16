@@ -167,8 +167,6 @@ class MegatronBasicFeature(AbstractFeature):
                                     apply_wrapper=True)
 
     def register_tensor_parallel_patches(self, patch_manager, args):
-        from hcu_megatron.core.tensor_parallel.random import checkpoint_wrapper
-
         # VocabParallelEmbedding
         patch_manager.register_patch('megatron.core.tensor_parallel.layers.VocabParallelEmbedding.forward',
                                     torch.compile(mode='max-autotune-no-cudagraphs'),
@@ -190,11 +188,6 @@ class MegatronBasicFeature(AbstractFeature):
         # reduce_from_tensor_model_parallel_region
         patch_manager.register_patch('megatron.core.tensor_parallel.mappings.reduce_from_tensor_model_parallel_region',
                                     torch._dynamo.disable,
-                                    apply_wrapper=True)
-        
-        # checkpoint_wrapper for RiPipe
-        patch_manager.register_patch('megatron.core.tensor_parallel.random.checkpoint',
-                                    checkpoint_wrapper,
                                     apply_wrapper=True)
 
     def register_pipeline_parallel_patches(self, patch_manager, args):
