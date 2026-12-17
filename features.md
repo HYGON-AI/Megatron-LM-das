@@ -106,8 +106,8 @@ def unpermute(
 + megatron支持对所有transformer/mtp层进行重计算，该情形下模型训练显存占用小，但是训练性能通常较差。为了在显存满足要求的同时，提高模型训练性能，hcu megatron支持对指定tranformer/mtp层进行重计算。使用该重计算方式，需要开启以下参数：
 ```
 --recompute-granularity full
---recompute-layer-ids 0 4 8 12   # 对第0、4、8和12 transformer层进行重计算（从0开始对tranformer层进行编号）
---recompute-mtp-layer-ids 0    # 对第0 mtp层进行重计算（从0开始对mtp层进行编号）
+--recompute-layer-ids 0 4 8 12   # 对第0、4、8和12 transformer层进行重计算（从0开始对tranformer层进行编号）。数值可调整
+--recompute-mtp-layer-ids 0    # 对第0 mtp层进行重计算（从0开始对mtp层进行编号）。数值可调整
 ```
 + 注意事项：
 1. recompute-layer-ids的给定值范围为[0, N<sub>total_layers</sub>-1]，N<sub>total_layers</sub>为模型中transformer层数;
@@ -116,24 +116,42 @@ def unpermute(
 4. 不允许设置recompute-method参数。
 
 ### 项目支持sync-free moe
-MoE中的动态形状会触发CPU-GPU同步，造成显著的CPU开销，影响模型训练性能。本项目参考amd primus实现支持sync-free moe，通过分级融合策略，逐步消除MoE流水线中CPU-GPU同步开销，提升训练吞吐。本项目支持三种级别融合程度，级别越高，消除的同步环节越多。<br>
+MoE中的动态形状会触发CPU-GPU同步，造成显著的CPU开销，影响模型训练性能。本项目提供两种sync-free moe实现：（1）基于turbo的sync-free moe；(2) 基于te融合op的sync-free moe。
+#### **基于turbo的sync-free moe**
+该实现参考amd primus，通过分级融合策略，逐步消除MoE流水线中CPU-GPU同步开销，提升训练吞吐。本项目支持三种级别融合程度，级别越高，消除的同步环节越多。<br>
 Stage 1：启用 router 与 permutation 的融合，消除这两处的 CPU 同步。<br>
 Stage 2：在 Stage 1 基础上，加入无同步的 DeepEP dispatch 与 Turbo grouped GEMM。<br>
 Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_act_with_probs），实现全流水线无同步。<br>
 
-使用该特性需要在训练脚本中增加以下参数：
+使用该sync-free moe实现需要在训练脚本中增加以下参数：
 ```
 --enable-sync-free-moe
---turbo-sync-free-moe-stage 1  # 表示融合级别，取值为1、2或3，默认为2
+--turbo-sync-free-moe-stage 1  # 表示融合级别，取值为1、2或3。如果使用turbo sync free moe，必须指定该参数
 ```
-在turbo-sync-free-moe-stage大于1时，使用deepep或者turbo deepep，需要额外增加以下参数：
+在turbo-sync-free-moe-stage大于1时，需要使用无同步的deepep或turbo deepep，需要额外增加以下参数：
 ```
 --moe-token-dispatcher-type flex
---moe-flex-dispatcher-backend deepep
 --moe-flex-dispatcher-num-sms 36   # 整型。表示分配给 deepep/turbo deepep的sm数量，数值可调整；
 --sync-free-moe-backend turbo  # 指定moe通信后端，deepep: 使用deepep; turbo: 使用turbo deepep;
 --turbo-deepep-use-comm-stream # 可选参数。在turbo-sync-free-moe-stage大于1并且sync-free-moe-backend=turbo时有效；启用后，turbo deepep 会使用内部流来执行 dispatch/combine。
 ```
+在turbo-sync-free-moe-stage大于1时，支持moe模型开启full_iteration cuda graph，此时需要增加一下参数：
+```
+--cuda-graph-impl full_iteration
+--no-check-for-nan-in-loss-and-grad
+--no-overlap-p2p-communication
+--cuda-graph-warmup-steps 5   # 进行cuda graph捕获前运行的迭代步数，可调整
+```
+#### **基于te融合op的sync-free moe**
+该方式结合te device grouped gemm和无同步的deepep(或turbo deepep)实现sync-free moe，使用时需指定以下参数：
+```
+--enable-sync-free-moe
+--use-transformer-engine-op-fuser
+--moe-token-dispatcher-type flex
+--moe-flex-dispatcher-num-sms 36   # 整型。表示分配给 deepep/turbo deepep的sm数量，数值可调整；
+--sync-free-moe-backend turbo  # 指定moe通信后端，deepep: 使用deepep; turbo: 使用turbo deepep;
+```
+使用该sy-free moe实现，同样支持开启full_iteration cuda graph。
 
 ### 训练数据可视化
 + 项目支持对pipeline调度数据进行可视化，该功能参考[amd primus](https://github.com/AMD-AGI/Primus/blob/main/tools/visualization/pp_vis/README.md)项目。使用该功能，需要增加以下参数:

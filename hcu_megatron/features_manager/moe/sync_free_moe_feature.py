@@ -10,7 +10,7 @@ from ..feature import AbstractFeature
 class SyncFreeMoeFeature(AbstractFeature):
     def __init__(self):
         super().__init__('sync-free-moe')
-        self.all_sync_free_moe_params = None
+        self.all_turbo_sync_free_moe_params = None
 
     def register_args(self, parser: ArgumentParser):
         group = parser.add_argument_group(title=self.feature_name)
@@ -22,7 +22,7 @@ class SyncFreeMoeFeature(AbstractFeature):
                            type=str, default=None, choices=['deepep', 'turbo'],
                            help='The backend to use for sync free moe')
         group.add_argument('--turbo-sync-free-moe-stage',
-                           type=int, default=2, choices=[1, 2, 3],
+                           type=int, default=0, choices=[0, 1, 2, 3],
                            help='Sync-Free MoE optimization levels provided by primus')
         group.add_argument('--use-turbo-topk-router', action='store_true', default=False,
                            help='Replace TopKRouter with PrimusTopKRouter')
@@ -57,7 +57,7 @@ class SyncFreeMoeFeature(AbstractFeature):
                 "use_turbo_fused_act_with_probs": True,
             },
         }
-        self.all_sync_free_moe_params = list(sync_free_moe_options[3].keys())
+        self.all_turbo_sync_free_moe_params = list(sync_free_moe_options[3].keys())
 
         stage = args.turbo_sync_free_moe_stage
 
@@ -70,7 +70,7 @@ class SyncFreeMoeFeature(AbstractFeature):
         if not args.sync_free_moe:
             return args
 
-        if (
+        if args.turbo_sync_free_moe_stage and (
             args.use_turbo_topk_router
             or args.use_turbo_moe_permute_fusion
             or args.use_turbo_grouped_gemm
@@ -79,36 +79,44 @@ class SyncFreeMoeFeature(AbstractFeature):
             warnings.warn("values of turbo-related parameters change with turbo_sync_free_moe_stage; "
                           "directly setting turbo-related parameters may be ineffective.")
 
-        # prioritize the use of turbo_sync_free_moe_stage
-        options = self._get_sync_free_moe_options(args)
         if args.turbo_sync_free_moe_stage > 1:
             assert args.sync_free_moe_backend is not None, "sync_free_moe_backend should be specified when turbo_sync_free_moe_stage > 1"
+            assert args.moe_token_dispatcher_type == "flex", "Only flex token dispatcher is supported when turbo_sync_free_moe_stage > 1"
 
-        for param in self.all_sync_free_moe_params:
-            if param in options:
-                setattr(args, param, options[param])
+        if args.sync_free_moe_backend == "deepep":
+            assert args.moe_token_dispatcher_type == "flex", "moe_token_dispatcher_type should be set to flex when sync_free_moe_backend is deepep"
 
-            elif getattr(args, param, False):
-                warnings.warn(f"{param} is set to False when turbo_sync_free_moe_stage is {args.turbo_sync_free_moe_stage}")
-                setattr(args, param, False)
+        # prioritize the use of turbo_sync_free_moe_stage
+        if args.turbo_sync_free_moe_stage > 0:
+            options = self._get_sync_free_moe_options(args)
+            for param in self.all_turbo_sync_free_moe_params:
+                if param in options:
+                    setattr(args, param, options[param])
+
+                elif getattr(args, param, False):
+                    warnings.warn(f"{param} is set to False when turbo_sync_free_moe_stage is {args.turbo_sync_free_moe_stage}")
+                    setattr(args, param, False)
+
+        if args.use_turbo_grouped_gemm and args.use_transformer_engine_op_fuser:
+            raise ValueError(f"use_turbo_grouped_gemm and use_transformer_engine_op_fuser cannot both be True at the same time.")
 
         return args
 
-    def validate_args(self, args):
-        if args.sync_free_moe:
-            if args.fp8 or args.fp4:
-                assert args.moe_router_padding_for_quantization, "moe_router_padding_for_quantization should be True if using fp8/fp4."
+    # def validate_args(self, args):
+    #     if args.sync_free_moe:
+    #         if args.fp8 or args.fp4:
+    #             assert args.moe_router_padding_for_quantization, "moe_router_padding_for_quantization should be True if using fp8/fp4."
 
-        return args
+    #     return args
 
     def register_patches(self, patch_manager, args):
         args = self.pre_validate_args(args)
         if args.sync_free_moe:
             if args.use_turbo_topk_router:
-                from hcu_megatron.core.transformer.moe.router import PrimusTopKRouter
+                from hcu_megatron.core.models.gpt.moe_module_specs import get_moe_module_spec_for_backend
 
-                patch_manager.register_patch("megatron.core.transformer.moe.router.TopKRouter.routing",
-                                             PrimusTopKRouter.routing)
+                patch_manager.register_patch("hcu_megatron.core.models.gpt.moe_module_specs.get_moe_module_spec_for_backend",
+                                             get_moe_module_spec_for_backend)
 
             if args.use_turbo_moe_permute_fusion:
                 from hcu_megatron.core.extensions.transformer_engine import (
@@ -130,7 +138,7 @@ class SyncFreeMoeFeature(AbstractFeature):
                 patch_manager.register_patch("megatron.core.extensions.transformer_engine.fused_unpermute",
                                              moe_unpermute)
 
-            if args.turbo_sync_free_moe_stage > 1 and args.sync_free_moe_backend == "turbo":
+            if args.sync_free_moe_backend == "turbo":
                 from hcu_megatron.core.transformer.moe.token_dispatcher import PrimusTurboDeepEPTokenDispatcher
 
                 patch_manager.register_patch("megatron.core.transformer.moe.token_dispatcher.MoEFlexTokenDispatcher",
@@ -146,8 +154,16 @@ class SyncFreeMoeFeature(AbstractFeature):
                 patch_manager.register_patch('megatron.core.full_cuda_graph.FullCudaGraphWrapper.__call__',
                                             FullCudaGraphWrapper.__call__)
 
-            if args.turbo_sync_free_moe_stage > 1 and args.sync_free_moe_backend == "deepep":
+            if args.sync_free_moe_backend == "deepep":
                 from hcu_megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
 
                 patch_manager.register_patch("megatron.core.transformer.moe.token_dispatcher.MoEFlexTokenDispatcher",
                                             MoEFlexTokenDispatcher)
+
+            from megatron.core.transformer.moe.moe_utils import permute, skip_routed_expert_padding
+
+            # sync free moe supports fp8/fp4
+            patch_manager.register_patch("megatron.core.transformer.moe.moe_utils.permute",
+                                        permute)
+            patch_manager.register_patch("megatron.core.transformer.moe.moe_utils.skip_routed_expert_padding",
+                                        skip_routed_expert_padding)
