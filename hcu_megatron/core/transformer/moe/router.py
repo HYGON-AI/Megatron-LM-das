@@ -7,10 +7,12 @@
 from typing import Tuple
 
 import torch
+
 from megatron.core.transformer.moe.moe_utils import apply_router_token_dropping
+from megatron.core.transformer.moe.router import TopKRouter
 
 
-class PrimusTopKRouter():
+class PrimusTopKRouter(TopKRouter):
     """Balanced route each token to the top-k experts."""
 
     def routing(self, logits: torch.Tensor, **kwargs) -> Tuple[torch.Tensor, torch.Tensor]:

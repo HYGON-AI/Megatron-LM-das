@@ -478,11 +478,12 @@ class TransformerConfig:
                 )
 
         if self.moe_expert_rank_capacity_factor is not None:
-            if self.moe_flex_dispatcher_backend not in ("hybridep", "ncclep"):
-                raise ValueError(
-                    "moe_expert_rank_capacity_factor requires moe_flex_dispatcher_backend to be "
-                    "'hybridep' or 'ncclep'."
-                )
+            if not self.sync_free_moe:
+                if self.moe_flex_dispatcher_backend not in ("hybridep", "ncclep"):
+                    raise ValueError(
+                        "moe_expert_rank_capacity_factor requires moe_flex_dispatcher_backend to be "
+                        "'hybridep' or 'ncclep'."
+                    )
             if (
                 self.moe_flex_dispatcher_backend == "hybridep"
                 and not self.use_transformer_engine_op_fuser
@@ -1403,6 +1404,27 @@ class TransformerConfig:
                                 'moe_preprocess cuda graph is not supported when there are '
                                 'DtoH copies and synchronizations in the preprocess step.'
                             )
+
+            if self.cuda_graph_impl == "full_iteration":
+                if self.moe_layer_freq == 1 or (
+                    isinstance(self.moe_layer_freq, list) and 1 in self.moe_layer_freq
+                ):
+                    assert self.sync_free_moe, 'sync free moe should be enabled when cuda_graph_impl="full_iteration".'
+                    assert self.sync_free_moe_backend is not None, 'sync_free_moe_backend should be specified when cuda_graph_impl="full_iteration".'
+                    assert (
+                        self.use_turbo_grouped_gemm or self.use_transformer_engine_op_fuser
+                    ), (
+                        "either use_turbo_grouped_gemm or use_transformer_engine_op_fuser "
+                        'should be True when cuda_graph_impl="full_iteration".'
+                    )
+
+                    if  self.sync_free_moe_backend == "deepep" and (
+                        (self.fp8 or self.fp4)
+                    ):
+                        # function _pad_routing_map contains a D2H operation
+                        assert not self.moe_router_padding_for_quantization, (
+                            "moe_router_padding_for_quantization should be False when using deepep as sync free moe backend."
+                        )
 
             if self.recompute_granularity:
                 if self.recompute_granularity != "selective":

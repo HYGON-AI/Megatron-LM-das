@@ -157,7 +157,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
         # enable sync-free moe to elimiate deepep cpu busy-wait
         num_worst_tokens, permute_max_token_num = 0, 0
-        if args.turbo_sync_free_moe_stage > 1:
+        if args.turbo_sync_free_moe_stage > 1 or args.cuda_graph_impl == "full_iteration":
             if args.sequence_parallel:
                 seq_length = args.seq_length // args.tensor_model_parallel_size
             else:
@@ -168,7 +168,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
                 # fully sync-free moe
                 permute_max_token_num = num_worst_tokens * config.moe_router_topk
 
-        use_turbo_grouped_gemm = args.use_turbo_grouped_gemm
+        use_cuda_num_tokens_per_expert = args.use_turbo_grouped_gemm or args.cuda_graph_impl == "full_iteration"
         assert primus_turbo_torch is not None, "Failed to import 'primus_turbo'. Please make sure it is installed."
         self.deepep_dispatcher = primus_turbo_torch.modules.DeepEPTokenDispatcher(
             num_experts=config.num_moe_experts,
@@ -184,7 +184,7 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
             deepep_use_comm_stream=args.turbo_deepep_use_comm_stream,
             deepep_num_use_cu=args.moe_flex_dispatcher_num_sms,
             deepep_num_worst_tokens=num_worst_tokens,
-            deepep_use_cuda_num_tokens_per_expert=use_turbo_grouped_gemm,
+            deepep_use_cuda_num_tokens_per_expert=use_cuda_num_tokens_per_expert,
         )
         # This is just a place holder.
         # The communication manager class is not used in Primus Turbo's DeepEP dispatcher.
@@ -459,7 +459,9 @@ class MoEFlexTokenDispatcher(MegatronCoreMoEFlexTokenDispatcher):
 
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
-        if self.config.moe_flex_dispatcher_backend == "deepep":
+        if self.config.moe_flex_dispatcher_backend == "deepep" or (
+            self.config.sync_free_moe and self.config.sync_free_moe_backend == "deepep"
+        ):
             assert self.tp_size * self.ep_size > 1, "DeepEP dispatcher requires TPxEP > 1"
 
             args = get_args()
