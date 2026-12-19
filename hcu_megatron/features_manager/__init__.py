@@ -1,6 +1,7 @@
 from .pipeline_parallel.pipeline_feature import PipelineFeature
 from .pipeline_parallel.ripipe_feature import RiPipeFeature
 from .tensor_parallel.parallel_linear_feature import ParallelLinearFeature
+from .tensor_parallel.gtp_feature import GTPFeature
 from .optimizer.optimizer_feature import OptimizerFeature
 from .communication.gradient_compress_feature import GradientCompressFeature
 from .communication.quantize_comm_feature import QuantizeCommFeature
@@ -25,6 +26,7 @@ ADAPTOR_FEATURES = [
     QuantizeCommFeature(),
     RecomputeActivationFeature(),
     MegatronBasicFeature(),
+    GTPFeature(),
     MinimumBasicFeature(),
     HyperConnectionFeature(),
     SyncFreeMoeFeature(),
