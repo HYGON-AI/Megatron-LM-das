@@ -65,14 +65,14 @@ prepare_das_workspace() {
         fi
     done
 
-    if ! git -C "${repo_root}" -c http.version=HTTP/1.1 submodule update --init --force; then
+    if ! git -C "${repo_root}" -c http.version=HTTP/1.1 submodule update --init --force --depth=1; then
         # A valid HEAD does not prove the pinned object is available, so retry
         # once from clean top-level submodule state after an update failure.
         echo "Reinitializing CI submodules after update failure"
         for submodule_path in "${top_level_submodules[@]}"; do
             reset_das_submodule "${repo_root}" "${git_dir}" "${submodule_path}"
         done
-        git -C "${repo_root}" -c http.version=HTTP/1.1 submodule update --init --force
+        git -C "${repo_root}" -c http.version=HTTP/1.1 submodule update --init --force --depth=1
     fi
 
     # Pinned submodule verification (gitlink + checkout), guards against drift.

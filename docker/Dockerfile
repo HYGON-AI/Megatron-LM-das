@@ -170,6 +170,19 @@ RUN : "${RESOURCE_SERVER_URL:?RESOURCE_SERVER_URL build argument is required}" &
     bash /tmp/hcu_llvm_installer.sh --major "${MAJOR}" && \
     rm -f /tmp/hcu_llvm_installer.sh
 
+# DTK blas cut: 安装脚本由 CI_scripts 统一维护(会不定时更新), 构建时直接拉取执行, 本仓库不维护脚本本身。
+# 不传 --version: 脚本按基础镜像 /opt/dtk/.info/version-dev 判断 DTK 线, 取该线 latest 下
+# 当前系统(按 /etc/os-release 识别)构建日期最新的 x86_64 blas cut 包, 解压后 cp -a 覆盖
+# /opt/dtk 下同名文件, 并在 /opt/dtk/blas_cut.info 记录本次安装的版本。
+# 放在编译类步骤(rccl-tests)之前, 保证构建期链接到的是打过补丁的 dtk 库。
+# --keep: 保留下载的安装包到 /opt/blas_cut(默认装完即删)
+RUN curl -fsSL --retry 3 --retry-delay 2 \
+        "http://10.16.1.201:8000/Jenkins/CI_scripts/dtk_blas_cut_installer.sh" \
+        -o /tmp/dtk_blas_cut_installer.sh && \
+    mkdir -p /opt/blas_cut && cd /opt/blas_cut && \
+    bash /tmp/dtk_blas_cut_installer.sh --keep && \
+    rm -f /tmp/dtk_blas_cut_installer.sh
+
 # ---layer---
 RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && pip install torch==${TORCH_VERSION} nvidia-resiliency-ext==0.7.0 \
@@ -181,8 +194,8 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && das-install transformer-engine ${TORCH_TAG} \
     && das-install deep-ep ${TORCH_TAG} \
     && das-install fast-hadamard-transform ${TORCH_TAG} \
-    && das-install hip-dsa ${TORCH_TAG} \
-    && das-install mhc-fused-kernel ${TORCH_TAG} \
+    && das-install flash-train ${TORCH_TAG} \
+    && das-install flydsl ${TORCH_TAG} \
     && das-install flash-mla ${TORCH_TAG} \
     && das-install tilelang ${TORCH_TAG} \
     && das-install byte-flux ${TORCH_TAG} \
@@ -192,11 +205,9 @@ RUN TORCH_TAG="torch${TORCH_VERSION//./}" \
     && rm -f /usr/local/bin/das-install
 
 COPY requirements/requirements.txt /tmp/requirements.txt
-# requirements / ms-swift / mcore-bridge 一次交给 resolver, 避免后一次安装静默升降前一次装好的版本
 RUN pip install --no-cache-dir \
         -r /tmp/requirements.txt \
-        ms-swift==4.6.0 \
-        mcore-bridge==1.6.5 \
+        amdsmi==1.0.0+630c16a6.dirty \
     && pip check \
     && pip cache purge \
     && rm -f /tmp/requirements.txt
