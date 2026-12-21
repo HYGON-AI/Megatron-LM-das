@@ -157,18 +157,18 @@ class PrimusTurboDeepEPTokenDispatcher(MoETokenDispatcher):
 
         # enable sync-free moe to elimiate deepep cpu busy-wait
         num_worst_tokens, permute_max_token_num = 0, 0
-        if args.turbo_sync_free_moe_stage > 1 or args.cuda_graph_impl == "full_iteration":
+        if args.turbo_sync_free_moe_stage > 1 or args.use_transformer_engine_op_fuser:
             if args.sequence_parallel:
                 seq_length = args.seq_length // args.tensor_model_parallel_size
             else:
                 seq_length = args.seq_length
             num_tokens = seq_length // args.context_parallel_size * args.micro_batch_size
             num_worst_tokens = num_tokens * self.tp_ep_group.size()
-            if args.turbo_sync_free_moe_stage > 2:
+            if args.turbo_sync_free_moe_stage > 2 or args.use_transformer_engine_op_fuser:
                 # fully sync-free moe
                 permute_max_token_num = num_worst_tokens * config.moe_router_topk
 
-        use_cuda_num_tokens_per_expert = args.use_turbo_grouped_gemm or args.cuda_graph_impl == "full_iteration"
+        use_cuda_num_tokens_per_expert = args.use_turbo_grouped_gemm or args.use_transformer_engine_op_fuser
         assert primus_turbo_torch is not None, "Failed to import 'primus_turbo'. Please make sure it is installed."
         self.deepep_dispatcher = primus_turbo_torch.modules.DeepEPTokenDispatcher(
             num_experts=config.num_moe_experts,
