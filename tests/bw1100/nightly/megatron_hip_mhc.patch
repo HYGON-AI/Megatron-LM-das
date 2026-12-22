@@ -1,6 +1,6 @@
 # HCU (HIP) fused mHC kernel backend for Megatron-LM.
 #
-# Adds a fused_mhc dispatch branch ahead of the triton/cuTile backends, gated
+# Adds a flash_train.torch (HIP) dispatch branch ahead of triton/cuTile, gated
 # on _backend_uses_hip(backend) so an explicit native/triton/cutile request is
 # still honored. The bridge copy tests is_hip_available() alone, which ignores
 # the backend argument and breaks mhc_fused_backend selection.
@@ -20,11 +20,11 @@ index b288190a4..716430037 100644
  
  
 +# ---------------------------------------------------------------------------
-+# Check HIP (fused_mhc) availability
++# Check HIP (flash_train.torch) availability
 +# ---------------------------------------------------------------------------
 +_HIP_AVAILABLE = False
 +try:
-+    from fused_mhc import (
++    from flash_train.torch import (
 +        FusedSinkhorn as HipFusedSinkhorn,
 +        FusedHAggregate as HipFusedHAggregate,
 +        FusedHPostBDA as HipFusedHPostBDA,
@@ -56,7 +56,7 @@ index b288190a4..716430037 100644
  
  
 +def _backend_uses_hip(backend: MHCBackend) -> bool:
-+    """Whether the HCU (``fused_mhc``) kernels serve this backend policy.
++    """Whether the HCU (``flash_train.torch``) kernels serve this backend policy.
 +
 +    On HCU the HIP kernels are the fused implementation, so they take priority
 +    under ``"auto"``. An explicit ``"native"``, ``"triton"`` or ``"cutile"``
@@ -109,9 +109,22 @@ index b288190a4..716430037 100644
          return CutileProjRmsComputeH.apply(
              x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
 diff --git a/tests/unit_tests/fusions/test_fused_mhc_kernels.py b/tests/unit_tests/fusions/test_fused_mhc_kernels.py
+index b8a85a6..5054278 100644
 --- a/tests/unit_tests/fusions/test_fused_mhc_kernels.py
 +++ b/tests/unit_tests/fusions/test_fused_mhc_kernels.py
-@@ -1670,6 +1670,12 @@ class TestExplicitBackendDispatch:
+@@ -33,6 +33,11 @@ _require_triton = pytest.mark.skipif(not is_triton_available(), reason="Triton n
+ def _skip_without_cuda():
+     if not torch.cuda.is_available():
+         pytest.skip("CUDA not available")
++    # Reseed per test: _rand() draws unseeded uniform data, and several
++    # assertions (e.g. the scalar alpha_* gradients) are sensitive to the
++    # draw. Without a fixed seed the same test passes or fails depending on
++    # how much RNG the preceding tests consumed.
++    torch.manual_seed(1234)
+ 
+ 
+ DTYPE = torch.bfloat16
+@@ -1670,6 +1675,12 @@ class TestExplicitBackendDispatch:
      def test_h_aggregate_auto_mixes_triton_forward_and_cutile_backward(self, monkeypatch):
          from megatron.core.fusions import fused_mhc_kernels as fused_mod
  
@@ -124,6 +137,7 @@ diff --git a/tests/unit_tests/fusions/test_fused_mhc_kernels.py b/tests/unit_tes
          seen = []
  
          def get_triton_forward(backend):
+
 diff --git a/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py b/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py
 --- a/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py
 +++ b/tests/unit_tests/pipeline_parallel/test_pp_mhc_compatibility.py

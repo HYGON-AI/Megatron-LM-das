@@ -88,6 +88,12 @@ def unpermute(
 ### 项目支持ZB-H1流水线
 + 项目支持ZB-H1流水线调度，可提升小batch情形下训练性能。具体使用说明见[流水线并行](./docs/features/pipeline-parallel.md)
 
+### 项目支持RiPipe重计算独立调度
++ 项目支持基于交错式流水线的RiPipe重计算独立调度，将重计算与反向传播解耦，提供两种模式：
+  1. **Bubble 模式（`--recompute-in-bubble`）**：利用流水线气泡执行部分微批次的重计算，在较低性能开销下降低显存占用。
+  2. **Advance 模式（`--recompute-in-advance`）**：在等待下游梯度期间提前执行重计算，减少流水线气泡，提升训练吞吐。
++ 具体配置示例及使用限制见[RiPipe独立重计算调度](./docs/features/pipeline-ripipe.md)。
+
 ### 项目支持UltraEP
 + 项目支持基于冗余专家副本的MoE在线负载均衡及自动调优。具体使用说明见[UltraEP](./docs/features/ultraep.md)
 

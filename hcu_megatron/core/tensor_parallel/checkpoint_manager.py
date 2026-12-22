@@ -26,8 +26,13 @@ class PipelineCheckpointManager:
                 if len(layer_list_for_batch) != 0:
                     raise RuntimeError(
                         f"{torch.distributed.get_rank()} batch recompute list is not empty, got {layer_list_for_batch[0]} in index 0")
-            batch_list_for_chunk.clear()
-        
+        self.reset()
+
+    def reset(self):
+        """Release pending callbacks, including references held by a failed step."""
+        self.checkpoint_list.clear()
+        for batches in self.chunk_list:
+            batches.clear()
         self.open_ri_pipe = False
         self.do_pre_recompute = False
         self.chunk_do_recompute = True
@@ -61,7 +66,12 @@ class PipelineCheckpointManager:
         self.chunk_do_recompute = True
 
 
-def get_pipeline_checkpoint_manager(num_of_chunks=2):
-    if PipelineCheckpointManager.instance is None:
-        PipelineCheckpointManager.instance = PipelineCheckpointManager(num_of_chunks=num_of_chunks)
+def get_pipeline_checkpoint_manager(num_of_chunks=None):
+    manager = PipelineCheckpointManager.instance
+    if manager is not None and num_of_chunks is not None and len(manager.chunk_list) != num_of_chunks:
+        if manager.open_ri_pipe or manager.checkpoint_list or any(manager.chunk_list):
+            raise RuntimeError("Cannot resize an active RiPipe checkpoint manager")
+        manager = None
+    if manager is None:
+        PipelineCheckpointManager.instance = PipelineCheckpointManager(num_of_chunks=num_of_chunks or 2)
     return PipelineCheckpointManager.instance
