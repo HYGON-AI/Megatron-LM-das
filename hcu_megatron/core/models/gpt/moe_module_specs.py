@@ -38,7 +38,7 @@ def get_moe_module_spec_for_backend(
     shared_experts = partial(_build_shared_experts, submodules=mlp)
 
     # use PrimusTopKRouter if use_turbo_topk_router is True
-    router = PrimusTopKRouter if get_args.use_turbo_topk_router else TopKRouter
+    router = PrimusTopKRouter if get_args().use_turbo_topk_router else TopKRouter
 
     # MoE module spec
     return partial(
