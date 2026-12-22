@@ -76,17 +76,17 @@ MEGATRON_PATH=${MEGATRON_PATH:-$( dirname $( dirname ${CURRENT_DIR}))}
 export GPU_MAX_HW_QUEUES=4
 
 # split hyperparameters
-TP=2
+TP=4
 PP=1
-CP=1
+CP=2
 
 # batch hyperparameters
 MBS=1
-GBS=32
+GBS=4
 
 # seq hyperparameters
-SEQ_LEN=4096
-MAX_POSITION_EMBEDDINGS=40960
+SEQ_LEN=65536
+MAX_POSITION_EMBEDDINGS=65536
 
 # train iteration hyperparameters
 TRAIN_ITERS=${train_iters:-${TRAIN_ITERS:-500}}
