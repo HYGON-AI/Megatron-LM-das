@@ -103,10 +103,6 @@ class SyncFreeMoeFeature(AbstractFeature):
         if args.use_turbo_grouped_gemm and args.use_transformer_engine_op_fuser:
             raise ValueError(f"use_turbo_grouped_gemm and use_transformer_engine_op_fuser cannot both be True at the same time.")
 
-        # if args.sync_free_moe:
-        #     if args.fp8 or args.fp4:
-        #         assert args.moe_router_padding_for_quantization, "moe_router_padding_for_quantization should be True if using fp8/fp4."
-
         return args
 
     def register_patches(self, patch_manager, args):
