@@ -157,7 +157,7 @@ Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_
 --moe-flex-dispatcher-num-sms 36   # 整型。表示分配给 deepep/turbo deepep的sm数量，数值可调整；
 --sync-free-moe-backend turbo  # 指定moe通信后端，deepep: 使用deepep; turbo: 使用turbo deepep;
 ```
-使用该sy-free moe实现，同样支持开启full_iteration cuda graph。
+使用该sync-free moe实现，同样支持开启full_iteration cuda graph。
 
 **注意事项**<br>
 + sync-free-moe-backend为deepep时，如果使用fp8或者fp4训练时，不支持开启moe-router-padding-for-quantization，否则会引入D2H操作，导致cuda graph捕获异常。
