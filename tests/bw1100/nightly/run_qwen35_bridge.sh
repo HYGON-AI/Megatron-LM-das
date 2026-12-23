@@ -73,4 +73,4 @@ echo "recipe=${recipe}"
 echo "iters=${train_iters}"
 echo "model=${LOCAL_HF_PATH}"
 
-bash "${patched_script}" "${recipe}" train
+PYTHONPATH="${bridge_root}" bash "${patched_script}" "${recipe}" train
