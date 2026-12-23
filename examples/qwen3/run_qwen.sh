@@ -53,7 +53,7 @@ fi
 # mpirun 默认走 22 端口 ssh 到远端节点拉起进程；容器内 sshd 常不是 22，跨机必须用
 # plm_rsh_args 传实际端口，否则会卡在连接超时/被拒（root@<node>: Permission denied）。
 MPIRUN_SSH_ARGS=""
-if [[ "${LAUNCHER}" == "mpirun" && -n "${SSH_PORT}" ]]; then
+if [[ -n "${SSH_PORT}" ]]; then
     MPIRUN_SSH_ARGS="--mca plm_rsh_args '-p ${SSH_PORT}'"
 fi
 
