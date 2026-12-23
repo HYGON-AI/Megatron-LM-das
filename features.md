@@ -88,6 +88,12 @@ def unpermute(
 ### 项目支持ZB-H1流水线
 + 项目支持ZB-H1流水线调度，可提升小batch情形下训练性能。具体使用说明见[流水线并行](./docs/features/pipeline-parallel.md)
 
+### 项目支持RiPipe重计算独立调度
++ 项目支持基于交错式流水线的RiPipe重计算独立调度，将重计算与反向传播解耦，提供两种模式：
+  1. **Bubble 模式（`--recompute-in-bubble`）**：利用流水线气泡执行部分微批次的重计算，在较低性能开销下降低显存占用。
+  2. **Advance 模式（`--recompute-in-advance`）**：在等待下游梯度期间提前执行重计算，减少流水线气泡，提升训练吞吐。
++ 具体配置示例及使用限制见[RiPipe独立重计算调度](./docs/features/pipeline-ripipe.md)。
+
 ### 项目支持UltraEP
 + 项目支持基于冗余专家副本的MoE在线负载均衡及自动调优。具体使用说明见[UltraEP](./docs/features/ultraep.md)
 
@@ -102,15 +108,12 @@ def unpermute(
 ### 项目支持edgc
 + 项目支持PowerSGD低秩分解与误差反馈机制，能够根据训练阶段、系统环境及各流水线层的梯度熵变化，动态调整梯度压缩率。在显著降低通信开销的同时，有效保留关键梯度信息，兼顾训练效率与模型收敛精度。具体见[edgc](./docs/features/edgc.md)介绍
 
-### 项目支持激活值offload
-+ 在模型规格较大时，我们通常使用重计算降低显存占用，但是性能下降较严重，这里我们通过在前向计算时将激活值offload到CPU，在反向计算时，再将激活值copy到hcu来减少显存占用。具体见[激活值offload](./docs/features/async-activation-offload.md)
-
 ### 项目支持指定重计算层
 + megatron支持对所有transformer/mtp层进行重计算，该情形下模型训练显存占用小，但是训练性能通常较差。为了在显存满足要求的同时，提高模型训练性能，hcu megatron支持对指定tranformer/mtp层进行重计算。使用该重计算方式，需要开启以下参数：
 ```
 --recompute-granularity full
---recompute-layer-ids 0 4 8 12   # 对第0、4、8和12 transformer层进行重计算（从0开始对tranformer层进行编号）
---recompute-mtp-layer-ids 0    # 对第0 mtp层进行重计算（从0开始对mtp层进行编号）
+--recompute-layer-ids 0 4 8 12   # 对第0、4、8和12 transformer层进行重计算（从0开始对tranformer层进行编号）。数值可调整
+--recompute-mtp-layer-ids 0    # 对第0 mtp层进行重计算（从0开始对mtp层进行编号）。数值可调整
 ```
 + 注意事项：
 1. recompute-layer-ids的给定值范围为[0, N<sub>total_layers</sub>-1]，N<sub>total_layers</sub>为模型中transformer层数;
@@ -119,24 +122,45 @@ def unpermute(
 4. 不允许设置recompute-method参数。
 
 ### 项目支持sync-free moe
-MoE中的动态形状会触发CPU-GPU同步，造成显著的CPU开销，影响模型训练性能。本项目参考amd primus实现支持sync-free moe，通过分级融合策略，逐步消除MoE流水线中CPU-GPU同步开销，提升训练吞吐。本项目支持三种级别融合程度，级别越高，消除的同步环节越多。<br>
+MoE中的动态形状会触发CPU-GPU同步，造成显著的CPU开销，影响模型训练性能。本项目提供两种sync-free moe实现：（1）基于turbo的sync-free moe；(2) 基于te融合op的sync-free moe。
+#### **基于turbo的sync-free moe**
+该实现参考amd primus，通过分级融合策略，逐步消除MoE流水线中CPU-GPU同步开销，提升训练吞吐。本项目支持三种级别融合程度，级别越高，消除的同步环节越多。<br>
 Stage 1：启用 router 与 permutation 的融合，消除这两处的 CPU 同步。<br>
 Stage 2：在 Stage 1 基础上，加入无同步的 DeepEP dispatch 与 Turbo grouped GEMM。<br>
 Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_act_with_probs），实现全流水线无同步。<br>
 
-使用该特性需要在训练脚本中增加以下参数：
+使用该sync-free moe实现需要在训练脚本中增加以下参数：
 ```
 --enable-sync-free-moe
---turbo-sync-free-moe-stage 1  # 表示融合级别，取值为1、2或3，默认为2
+--turbo-sync-free-moe-stage 1  # 表示融合级别，取值为1、2或3。如果使用turbo sync free moe，必须指定该参数
 ```
-在turbo-sync-free-moe-stage大于1时，使用deepep或者turbo deepep，需要额外增加以下参数：
+在turbo-sync-free-moe-stage大于1时，需要使用无同步的deepep或turbo deepep，需要额外增加以下参数：
 ```
 --moe-token-dispatcher-type flex
---moe-flex-dispatcher-backend deepep
 --moe-flex-dispatcher-num-sms 36   # 整型。表示分配给 deepep/turbo deepep的sm数量，数值可调整；
 --sync-free-moe-backend turbo  # 指定moe通信后端，deepep: 使用deepep; turbo: 使用turbo deepep;
 --turbo-deepep-use-comm-stream # 可选参数。在turbo-sync-free-moe-stage大于1并且sync-free-moe-backend=turbo时有效；启用后，turbo deepep 会使用内部流来执行 dispatch/combine。
 ```
+在turbo-sync-free-moe-stage大于1时，支持moe模型开启full_iteration cuda graph，此时需要增加一下参数：
+```
+--cuda-graph-impl full_iteration
+--no-check-for-nan-in-loss-and-grad
+--no-overlap-p2p-communication
+--cuda-graph-warmup-steps 5   # 进行cuda graph捕获前运行的迭代步数，可调整
+```
+#### **基于te融合op的sync-free moe**
+该方式结合te device grouped gemm和无同步的deepep(或turbo deepep)实现sync-free moe，使用时需指定以下参数：
+```
+--enable-sync-free-moe
+--use-transformer-engine-op-fuser
+--moe-token-dispatcher-type flex
+--moe-flex-dispatcher-num-sms 36   # 整型。表示分配给 deepep/turbo deepep的sm数量，数值可调整；
+--sync-free-moe-backend turbo  # 指定moe通信后端，deepep: 使用deepep; turbo: 使用turbo deepep;
+```
+使用该sync-free moe实现，同样支持开启full_iteration cuda graph。
+
+**注意事项**<br>
++ sync-free-moe-backend为deepep时，如果使用fp8或者fp4训练时，不支持开启moe-router-padding-for-quantization，否则会引入D2H操作，导致cuda graph捕获异常。
 
 ### 训练数据可视化
 + 项目支持对pipeline调度数据进行可视化，该功能参考[amd primus](https://github.com/AMD-AGI/Primus/blob/main/tools/visualization/pp_vis/README.md)项目。使用该功能，需要增加以下参数:
@@ -147,8 +171,8 @@ Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_
 --dump-pp-data-dir <dir to write pp schedule data>   # 数据保存目录。可选参数，模型为<工作目录>/pp_data
 ```
 
-### 项目支持 Mega Moe
-+ 项目支持Mega Moe，将MoE层的all-to-all 通信与 grouped GEMM 融合，该功能参考[AMD Primus](https://github.com/AMD-AGI/Primus-Turbo/blob/main/docs/README_Mega_MoE.md)项目，使用如下参数开启：
+### 项目支持 Mega MoE
++ 项目支持Mega MoE，将MoE层的all-to-all 通信与 grouped GEMM 融合，该功能参考[AMD Primus](https://github.com/AMD-AGI/Primus-Turbo/blob/main/docs/README_Mega_MoE.md)项目，使用如下参数开启：
 ```
 --enable-mega-moe
 ```
@@ -163,3 +187,29 @@ Stage 3：在 Stage 2 基础上，进一步融合激活函数（use_turbo_fused_
 
 ### 项目支持TAOT
 + 项目支持基于拓扑感知规划和临时专家副本的MoE专家并行负载均衡方案。具体使用说明见[TAOT](./docs/features/taot.md)
+
+### 项目支持MoE模型同时开启ep overlap和full recomputation
+针对MoE模型，在开启ep overlap加速模型训练时，项目支持额外开启full recomputation，用以降低显存占用。<br>
+项目实现了两种ep overlap和full recomputation的结合方案。
++ 第一种方案如下图所示，该方案中一次前反向计算中的重计算与反向计算属于同一transformer layer，由于重计算与反向计算的依赖关系，只能掩盖2/3的a2a通信。
+
+<div align="center">
+  <img src="./docs/source/images/ep_overlap_full_recomputation_1.png" alt="示例图" style="width: 90%; height: auto;" />
+  <p>ep overlap和full recomputation结合方案一</p>
+</div>
+
++ 第二种方案如下图所示，该方案对计算/通信调度进行了调整，提前一层transformer layer的重计算，可以解除一次前反向计算中重计算/反向计算依赖关系，最终能掩盖的更多的a2a通信。对于有N层layer的transformer block，该方案能掩盖 $\frac{6N - 2}{6N}$ 的a2a通信。**需要注意的是该方案仅适用于 $N > 1$ 的场景。**
+
+<div align="center">
+  <img src="./docs/source/images/ep_overlap_full_recomputation_2.png" alt="示例图" style="width: 90%; height: auto;" />
+  <p>ep overlap和full recomputation结合方案二</p>
+</div>
+
+使用该特性需要在脚本中增加以下参数：
+```
+--integrate-recompute-to-ep-comm-overlap
+```
+如果使用第二种调度方案，需要额外增加以下参数：
+```
+--ep-overlap-early-recompute
+```

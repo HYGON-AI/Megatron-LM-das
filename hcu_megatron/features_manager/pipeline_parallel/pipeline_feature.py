@@ -216,6 +216,7 @@ class PipelineFeature(AbstractFeature):
         from hcu_megatron.core.pipeline_parallel.schedules import get_forward_backward_func_wrapper
         from hcu_megatron.core.transformer.multi_token_prediction import get_mtp_num_layers_to_build
         from hcu_megatron.core.utils import get_batch_on_this_tp_rank
+        from hcu_megatron.training.models.dist_utils import build_virtual_pipeline_stages
 
         patch_manager.register_patch('megatron.core.pipeline_parallel.schedules.get_forward_backward_func',
                                     get_forward_backward_func_wrapper,
@@ -226,6 +227,10 @@ class PipelineFeature(AbstractFeature):
                                     build_layer_callables_without_split_attn)
         # (1) dualpipev, (2) vocabulary parallelism
         patch_manager.register_patch('megatron.core.utils.get_batch_on_this_tp_rank', get_batch_on_this_tp_rank)
+
+        # dualpipev
+        patch_manager.register_patch('megatron.training.models.dist_utils.build_virtual_pipeline_stages',
+                                    build_virtual_pipeline_stages)
 
         if args.schedule_method == "dualpipev":
             from megatron.training.utils import print_rank_0

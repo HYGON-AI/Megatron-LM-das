@@ -41,15 +41,17 @@ def route_and_preprocess(mlp, hidden_states, is_recompute=False):
     the echo offloading planner (and install the echo expert weights) instead of
     feeding the raw router output to `preprocess`.
     """
-    from hcu_megatron.core.transformer.moe.token_dispatcher import new_dispatch_metadata
+    from hcu_megatron.core.transformer.moe.token_dispatcher import build_dispatch_metadata
 
-    if getattr(mlp.config, "cuda_graph_impl", "none") != "none":
-        raise NotImplementedError(
-            "EP overlap per-forward metadata currently requires --cuda-graph-impl none. "
-            "Graph capture/replay must also capture and restore the routing state."
-        )
-    metadata = new_dispatch_metadata(mlp.get_token_dispatcher(is_recompute))
-    if getattr(mlp.config, "moe_enable_echo", False):
+    moe_enable_echo = getattr(mlp.config, "moe_enable_echo", False)
+    metadata = build_dispatch_metadata(mlp.get_token_dispatcher(is_recompute), moe_enable_echo)
+    if moe_enable_echo:
+        if getattr(mlp.config, "cuda_graph_impl", "none") != "none":
+            raise NotImplementedError(
+                "EP overlap per-forward metadata currently requires --cuda-graph-impl none. "
+                "Graph capture/replay must also capture and restore the routing state."
+            )
+
         from hcu_megatron.core.transformer.moe.moe_layer import echo_route_and_preprocess
 
         tokens, probs = echo_route_and_preprocess(
@@ -117,7 +119,7 @@ def build_transformer_layer_callables(layer: TransformerLayer):
             and hasattr(layer, 'cuda_graphs')
             and layer.cuda_graphs
         ):
-            if isinstance(layer.mlp, MoELayer):
+            if getattr(layer.config, "moe_enable_echo", False) and isinstance(layer.mlp, MoELayer):
                 raise NotImplementedError(
                     "EP overlap metadata requires eager fine-grained routing; "
                     "CUDA graph replay of pre-dispatch is not supported."
