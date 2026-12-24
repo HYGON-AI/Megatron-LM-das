@@ -23,8 +23,7 @@ ARG RCCL_TEST           # rccl-tests 仓库地址 (必传, 构建期强校验)
 ARG RCCL_TESTS_COMMIT   # rccl-tests 锁定 commit (必传, 构建期强校验)
 ARG RCCL_GPU_TARGETS    # 编译目标 GPU 架构列表 (必传, 构建期强校验), 空格分隔
 # --- run_nhc ---
-ARG NHC_REPO     # run_nhc 私有 GitLab 仓库地址（不含凭据，必传，构建期强校验）
-ARG RUN_NHC_COMMIT   # run_nhc 锁定 commit (必传, 构建期强校验)
+# 源码由 workflow 在构建前检出到 .ci/run_nhc，构建阶段只 COPY 本地源码并执行编译脚本
 
 # ============================================================================
 # run_nhc 二进制构建阶段
@@ -33,24 +32,11 @@ ARG RUN_NHC_COMMIT   # run_nhc 锁定 commit (必传, 构建期强校验)
 FROM ${BASE_IMAGE} AS run_nhc_builder
 SHELL ["/bin/bash", "-c"]
 ARG PIP_INDEX_URL
-ARG NHC_REPO
-ARG RUN_NHC_COMMIT
 
 # 依赖说明: run_nhc 仓库没有 requirements.txt; 全量扫描 import 后必需的第三方只有 requests
 # (redis / urllib3 在源码中均为 try/except 可选依赖, urllib3 随 requests 安装)
-RUN --mount=type=secret,id=gitlab_token \
-    set -euo pipefail && \
-    : "${PIP_INDEX_URL:?PIP_INDEX_URL build argument is required}" && \
-    : "${NHC_REPO:?NHC_REPO build argument is required}" && \
-    : "${RUN_NHC_COMMIT:?RUN_NHC_COMMIT build argument is required}" && \
-    GITLAB_TOKEN="$(cat /run/secrets/gitlab_token)" && \
-    : "${GITLAB_TOKEN:?GITLAB_TOKEN secret is empty}" && \
-    ENCODED_TOKEN="$(printf '%s' "${GITLAB_TOKEN}" | python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')" && \
-    case "${NHC_REPO}" in \
-      http://*) RUN_NHC="http://oauth2:${ENCODED_TOKEN}@${NHC_REPO#http://}" ;; \
-      https://*) RUN_NHC="https://oauth2:${ENCODED_TOKEN}@${NHC_REPO#https://}" ;; \
-      *) echo "Error: NHC_REPO must start with http:// or https://" >&2; exit 1 ;; \
-    esac && \
+# 配置 pip 源，供 run_nhc 编译依赖安装使用
+RUN : "${PIP_INDEX_URL:?PIP_INDEX_URL build argument is required}" && \
     PIP_HOST="$(python3 -c 'import sys; from urllib.parse import urlparse; print(urlparse(sys.argv[1]).hostname or "")' "${PIP_INDEX_URL}")" && \
     if [ -z "${PIP_HOST}" ]; then echo "Error: cannot extract host from PIP_INDEX_URL"; exit 1; fi && \
     mkdir -p ~/.pip && \
@@ -58,71 +44,14 @@ RUN --mount=type=secret,id=gitlab_token \
       '[global]' \
       "index-url = ${PIP_INDEX_URL}" \
       "trusted-host = ${PIP_HOST}" \
-      > ~/.pip/pip.conf && \
-    python3 -m pip install --no-cache-dir \
-      --extra-index-url https://mirrors.aliyun.com/pypi/simple/ \
-      --trusted-host mirrors.aliyun.com \
-      'pyinstaller==6.11.1' 'requests==2.32.3' && \
-    GIT_TERMINAL_PROMPT=0 git clone "${RUN_NHC}" /src/run_nhc && \
-    cd /src/run_nhc && git checkout "${RUN_NHC_COMMIT}" && \
-    rm -rf /src/run_nhc/.git && \
-    printf '%s\n' \
-      "src = '/src/run_nhc'" \
-      "nc = src + '/node_check'" \
-      "datas = [(nc + '/etc', 'etc'), (nc + '/tools', 'tools'), (nc + '/version', '.')]" \
-      "def analyze(script):" \
-      "    return Analysis([nc + '/' + script], pathex=[src], datas=datas," \
-      "                    hiddenimports=[], hookspath=[], hooksconfig={}," \
-      "                    runtime_hooks=[], excludes=[], noarchive=False)" \
-      "a_check = analyze('checkstatus.py')" \
-      "a_gen = analyze('generate_template.py')" \
-      "def make_exe(analysis, name):" \
-      "    return EXE(PYZ(analysis.pure), analysis.scripts, [], exclude_binaries=True," \
-      "               name=name, debug=False, bootloader_ignore_signals=False," \
-      "               strip=False, upx=False, console=True)" \
-      "exe_check = make_exe(a_check, 'checkstatus')" \
-      "exe_gen = make_exe(a_gen, 'generate_template')" \
-      "coll = COLLECT(exe_check, a_check.binaries, a_check.datas," \
-      "               exe_gen, a_gen.binaries, a_gen.datas," \
-      "               strip=False, upx=False, upx_exclude=[], name='bin')" \
-      > /src/run_nhc_bin.spec && \
-    mkdir -p /src/pyi-work /out/node_check/log && \
-    python3 -m PyInstaller --clean --noconfirm \
-        --distpath /src/pyi --workpath /src/pyi-work \
-        /src/run_nhc_bin.spec && \
-    cp -a /src/pyi/bin /out/node_check/bin && \
-    find /out/node_check/bin/_internal -type f -name 'readline*.so' -delete && \
-    cp -a /src/run_nhc/node_check/etc /out/node_check/etc
+      > ~/.pip/pip.conf
 
-# setuid wrapper
-RUN printf '%s\n' \
-      '#include <errno.h>' \
-      '#include <stdio.h>' \
-      '#include <stdlib.h>' \
-      '#include <string.h>' \
-      '#include <sys/stat.h>' \
-      '#include <unistd.h>' \
-      '' \
-      'int main(int argc, char *argv[]) {' \
-      '    if (setgid(0) != 0 || setuid(0) != 0) {' \
-      '        perror("failed to acquire root privileges");' \
-      '        return 126;' \
-      '    }' \
-      '    umask(022);' \
-      '    setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);' \
-      '    unsetenv("IFS"); unsetenv("LD_PRELOAD"); unsetenv("LD_LIBRARY_PATH");' \
-      '    unsetenv("PYTHONPATH"); unsetenv("PYTHONHOME");' \
-      '    char **args = calloc((size_t)argc + 1, sizeof(char *));' \
-      '    if (args == NULL) { perror("failed to allocate argument vector"); return 125; }' \
-      '    args[0] = "/opt/run_nhc/node_check/bin/checkstatus";' \
-      '    for (int i = 1; i < argc; ++i) { args[i] = argv[i]; }' \
-      '    execv(args[0], args);' \
-      '    fprintf(stderr, "failed to execute %s: %s\n", args[0], strerror(errno));' \
-      '    return errno == ENOENT ? 127 : 126;' \
-      '}' \
-      > /tmp/run_nhc_wrapper.c && \
-    gcc -O2 -Wall -Wextra -Werror /tmp/run_nhc_wrapper.c -o /out/run_nhc && \
-    rm -f /tmp/run_nhc_wrapper.c
+# run_nhc 源码由 workflow 在构建前检出到 .ci/run_nhc（不含 .git），
+# 构建阶段只 COPY 本地源码并通过脚本编译，不在构建阶段访问私有仓库。
+COPY .ci/run_nhc /src/run_nhc
+COPY scripts/build_run_nhc.sh /tmp/build_run_nhc.sh
+RUN bash /tmp/build_run_nhc.sh && \
+    rm -f /tmp/build_run_nhc.sh
 
 FROM ${BASE_IMAGE}
 
