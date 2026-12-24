@@ -99,6 +99,13 @@ Bridge 子模块，再设置 `PYTHONPATH`。PR 将 `BUCKET=tests/unit_tests` 传
 `.github/workflows/docker-image.yml` 负责构建并推送训练镜像，每次构建同时推送带时间戳
 的 tag 和滚动 tag `0.18.2-latest`（实际为 `<harbor>/megatron:latest`）。
 
+构建工作流会在 `docker build` 前从 `NHC_REPO` Variable 读取 `run_nhc` 私有仓库地址，
+并使用组织级 Secret `GITLAB_TOKEN` 拉取到 `.ci/run_nhc`，checkout 后删除 `.git`。
+`docker/Dockerfile` 只 `COPY .ci/run_nhc` 并执行 `scripts/build_run_nhc.sh` 编译，不再
+在构建阶段访问私有仓库，也不接收 run_nhc 地址、commit 或令牌 build-arg。构建结束后
+workflow 会清理 `.ci/run_nhc`。若组织级配置未共享到本仓库，需要在仓库设置中配置同名
+Variable / Secret。
+
 本仓库不配 schedule：GitHub 对 schedule 是 best-effort（实测会推迟 4.5–6.5 小时），夜间
 构建改由 ciimage 仓（内网 GitLab）的定时流水线在每天 00:00（北京时间）调
 `workflow_dispatch` 触发，见 ciimage 仓的 `ci/trigger_megatron_nightly_image.yml`。临时补
