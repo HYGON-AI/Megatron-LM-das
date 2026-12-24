@@ -23,7 +23,7 @@ ARG RCCL_TEST           # rccl-tests 仓库地址 (必传, 构建期强校验)
 ARG RCCL_TESTS_COMMIT   # rccl-tests 锁定 commit (必传, 构建期强校验)
 ARG RCCL_GPU_TARGETS    # 编译目标 GPU 架构列表 (必传, 构建期强校验), 空格分隔
 # --- run_nhc ---
-ARG RUN_NHC     # run_nhc 源码仓库地址 (必传, 构建期强校验)
+ARG NHC_REPO     # run_nhc 私有 GitLab 仓库地址（不含凭据，必传，构建期强校验）
 ARG RUN_NHC_COMMIT   # run_nhc 锁定 commit (必传, 构建期强校验)
 
 # ============================================================================
@@ -33,14 +33,24 @@ ARG RUN_NHC_COMMIT   # run_nhc 锁定 commit (必传, 构建期强校验)
 FROM ${BASE_IMAGE} AS run_nhc_builder
 SHELL ["/bin/bash", "-c"]
 ARG PIP_INDEX_URL
-ARG RUN_NHC
+ARG NHC_REPO
 ARG RUN_NHC_COMMIT
 
 # 依赖说明: run_nhc 仓库没有 requirements.txt; 全量扫描 import 后必需的第三方只有 requests
 # (redis / urllib3 在源码中均为 try/except 可选依赖, urllib3 随 requests 安装)
-RUN : "${PIP_INDEX_URL:?PIP_INDEX_URL build argument is required}" && \
-    : "${RUN_NHC:?RUN_NHC build argument is required}" && \
+RUN --mount=type=secret,id=gitlab_token \
+    set -euo pipefail && \
+    : "${PIP_INDEX_URL:?PIP_INDEX_URL build argument is required}" && \
+    : "${NHC_REPO:?NHC_REPO build argument is required}" && \
     : "${RUN_NHC_COMMIT:?RUN_NHC_COMMIT build argument is required}" && \
+    GITLAB_TOKEN="$(cat /run/secrets/gitlab_token)" && \
+    : "${GITLAB_TOKEN:?GITLAB_TOKEN secret is empty}" && \
+    ENCODED_TOKEN="$(printf '%s' "${GITLAB_TOKEN}" | python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read(), safe=""))')" && \
+    case "${NHC_REPO}" in \
+      http://*) RUN_NHC="http://oauth2:${ENCODED_TOKEN}@${NHC_REPO#http://}" ;; \
+      https://*) RUN_NHC="https://oauth2:${ENCODED_TOKEN}@${NHC_REPO#https://}" ;; \
+      *) echo "Error: NHC_REPO must start with http:// or https://" >&2; exit 1 ;; \
+    esac && \
     PIP_HOST="$(python3 -c 'import sys; from urllib.parse import urlparse; print(urlparse(sys.argv[1]).hostname or "")' "${PIP_INDEX_URL}")" && \
     if [ -z "${PIP_HOST}" ]; then echo "Error: cannot extract host from PIP_INDEX_URL"; exit 1; fi && \
     mkdir -p ~/.pip && \
@@ -53,8 +63,9 @@ RUN : "${PIP_INDEX_URL:?PIP_INDEX_URL build argument is required}" && \
       --extra-index-url https://mirrors.aliyun.com/pypi/simple/ \
       --trusted-host mirrors.aliyun.com \
       'pyinstaller==6.11.1' 'requests==2.32.3' && \
-    git clone "${RUN_NHC}" /src/run_nhc && \
+    GIT_TERMINAL_PROMPT=0 git clone "${RUN_NHC}" /src/run_nhc && \
     cd /src/run_nhc && git checkout "${RUN_NHC_COMMIT}" && \
+    rm -rf /src/run_nhc/.git && \
     printf '%s\n' \
       "src = '/src/run_nhc'" \
       "nc = src + '/node_check'" \

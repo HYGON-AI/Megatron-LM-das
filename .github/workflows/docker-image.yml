@@ -13,6 +13,8 @@ env:
   # HARBOR_SITE / HARBOR_NAMESPACE / PIP_HOST / RESOURCE_SERVER_URL
   # 已在仓库环境变量(GitHub variables)中配置,
   # 通过 vars.* 引用, 此处不再重复定义; 仅保留代码内的派生/版本变量
+  # 使用 BuildKit secret 传递 GitLab 访问令牌，避免令牌进入 build-arg 或命令回显
+  DOCKER_BUILDKIT: "1"
   DTK_VERSION: "26.10"    # dtk 版本号; 基础镜像 tag & 产物 tag 的 dtk 段 & pip nightly 源 token (dtk2604) 由此拼接
   OS_VERSION: "ubuntu22.04" # 基础镜像 tag 的系统版本段
   PY_VERSION: "py3.12"      # 基础镜像 tag 的 python 版本段
@@ -51,7 +53,18 @@ jobs:
 
       - name: Build
         id: build_image
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          NHC_REPO: ${{ vars.NHC_REPO }}
         run: |
+          if [ -z "${NHC_REPO:-}" ]; then
+            echo "::error::缺少必需 Variable vars.NHC_REPO（run_nhc 私有仓库地址）"
+            exit 1
+          fi
+          if [ -z "${GITLAB_TOKEN:-}" ]; then
+            echo "::error::缺少必需密钥 secrets.GITLAB_TOKEN（用于拉取私有 run_nhc GitLab 仓库）"
+            exit 1
+          fi
           docker build --no-cache --network=host \
             --build-arg BASE_IMAGE="${BASE_IMAGE}" \
             --build-arg RESOURCE_SERVER_URL="${{ vars.RESOURCE_SERVER_URL }}" \
@@ -61,8 +74,9 @@ jobs:
             --build-arg RCCL_TESTS_COMMIT="${{ env.RCCL_TESTS_COMMIT }}" \
             --build-arg RCCL_GPU_TARGETS="${{ env.RCCL_GPU_TARGETS }}" \
             --build-arg RCCL_TEST="${{ vars.RCCL_TEST }}" \
-            --build-arg RUN_NHC="${{ vars.RUN_NHC }}" \
+            --build-arg NHC_REPO="${NHC_REPO}" \
             --build-arg RUN_NHC_COMMIT="${{ env.RUN_NHC_COMMIT }}" \
+            --secret id=gitlab_token,env=GITLAB_TOKEN \
             -t "${{ vars.HARBOR_SITE }}/${{ vars.HARBOR_NAMESPACE }}/${IMAGE_TAG}" \
             -f docker/Dockerfile .
 
