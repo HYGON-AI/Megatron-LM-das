@@ -49,6 +49,35 @@ jobs:
           echo "IMAGE_TAG=megatron:${MEGATRON_VERSION}-ubuntu22.04-dtk${DTK_VERSION//./}-${PY}-${BUILD_TIME}" >> "$GITHUB_ENV"
           echo "LATEST_TAG=megatron:latest" >> "$GITHUB_ENV"
 
+      - name: 拉取 run_nhc 源码
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          NHC_REPO: ${{ vars.NHC_REPO }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NHC_REPO:-}" ]; then
+            echo "::error::缺少必需 Variable vars.NHC_REPO（run_nhc 私有仓库地址）"
+            exit 1
+          fi
+          if [ -z "${GITLAB_TOKEN:-}" ]; then
+            echo "::error::缺少必需密钥 secrets.GITLAB_TOKEN（用于拉取私有 run_nhc GitLab 仓库）"
+            exit 1
+          fi
+          case "${NHC_REPO}" in
+            http://*) RUN_NHC_URL="http://oauth2:${GITLAB_TOKEN}@${NHC_REPO#http://}" ;;
+            https://*) RUN_NHC_URL="https://oauth2:${GITLAB_TOKEN}@${NHC_REPO#https://}" ;;
+            *)
+              echo "::error::NHC_REPO 必须以 http:// 或 https:// 开头"
+              exit 1
+              ;;
+          esac
+          rm -rf .ci/run_nhc
+          mkdir -p .ci
+          GIT_TERMINAL_PROMPT=0 git clone "${RUN_NHC_URL}" .ci/run_nhc
+          git -C .ci/run_nhc checkout "${RUN_NHC_COMMIT}"
+          # 构建只需要源码，清理含凭据的 git 元数据
+          rm -rf .ci/run_nhc/.git
+
       - name: Build
         id: build_image
         run: |
@@ -61,8 +90,6 @@ jobs:
             --build-arg RCCL_TESTS_COMMIT="${{ env.RCCL_TESTS_COMMIT }}" \
             --build-arg RCCL_GPU_TARGETS="${{ env.RCCL_GPU_TARGETS }}" \
             --build-arg RCCL_TEST="${{ vars.RCCL_TEST }}" \
-            --build-arg RUN_NHC="${{ vars.RUN_NHC }}" \
-            --build-arg RUN_NHC_COMMIT="${{ env.RUN_NHC_COMMIT }}" \
             -t "${{ vars.HARBOR_SITE }}/${{ vars.HARBOR_NAMESPACE }}/${IMAGE_TAG}" \
             -f docker/Dockerfile .
 
@@ -127,3 +154,9 @@ jobs:
         if: always() && steps.tag_image.outcome == 'success'
         run: |
           docker rmi "${{ vars.HARBOR_SITE }}/${{ vars.HARBOR_NAMESPACE }}/${LATEST_TAG}" || true
+
+      - name: 清理 run_nhc 源码
+        if: always()
+        run: |
+          rm -rf .ci/run_nhc
+          rmdir .ci 2>/dev/null || true
