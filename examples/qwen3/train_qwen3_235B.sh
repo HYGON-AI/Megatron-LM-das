@@ -1,6 +1,8 @@
 #!/bin/bash
 
-INITIALIZATION_ARGS=( --num-workers 2)
+# BW1000, 32 x 8 GPUs. Run from examples/qwen3 with one host per line.
+# TRAIN_SCRIPT=train_qwen3_235B.sh SSH_PORT=25960 bash run_qwen.sh hostfile 32
+INITIALIZATION_ARGS=( --num-workers 0)
 
 for para in $*
 do
@@ -32,7 +34,7 @@ done
 # data path
 DATA_PATH=${data_path}
 TOKENIZER_MODEL_PATH=${tokenizer_path}
-CHECKPOINT_PATH=${checkpoint_path}
+CHECKPOINT_PATH=${checkpoint_path:-./qwen3_235B}
 
 # 运行环境参数
 DIST_URL=${1}
@@ -54,27 +56,29 @@ MEGATRON_PATH=$( dirname $( dirname ${CURRENT_DIR}))
 export GPU_MAX_HW_QUEUES=4
 
 export GROUPED_GEMM_BatchLinear=1
-export NVTE_MOE_BATCHCOUNT=16 # num_experts/ep
+export NVTE_MOE_BATCHCOUNT=4 # num_experts/ep
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+export HSA_VMEM_POOL_SIZE=${HSA_VMEM_POOL_SIZE:-67108864}
 
 # split hyperparameters
 TP=4
-PP=16
-CP=2
-EP=8
+PP=8
+CP=1
+EP=32
 ETP=1
-FIRST_PP_LAYERS=5
-LAST_PP_LAYERS=5
+FIRST_PP_LAYERS=11
+LAST_PP_LAYERS=11
 
 # batch hyperparameters
 MBS=1
-GBS=128
+GBS=256
 
 # seq hyperparameters
-SEQ_LEN=4096
+SEQ_LEN=8192
 MAX_POSITION_EMBEDDINGS=262144
 
 # train iteration hyperparameters
-TRAIN_ITERS=50
+TRAIN_ITERS=6
 LR_WARMUP_ITERS=1
 
 MPI_DISTRIBUTED_ARGS=(
@@ -137,7 +141,6 @@ TRAINING_ARGS=(
     --use-precision-aware-optimizer
     --main-grads-dtype bf16
     --main-params-dtype fp16
-    --enable-cuda-graph
 )
 
 MOE_ARGS=(
@@ -172,9 +175,16 @@ DATA_ARGS=(
     --split 949,50,1
 )
 
+EVAL_ITERS=5
+if [[ -z $DATA_PATH && -z $TOKENIZER_MODEL_PATH ]]; then
+    DATA_ARGS=(--mock-data --tokenizer-type NullTokenizer --vocab-size 151936
+               --split 100,0,0 --data-cache-path "${CHECKPOINT_PATH}/index")
+    EVAL_ITERS=0
+fi
+
 EVAL_AND_LOGGING_ARGS=(
     --log-throughput
-    --eval-iters 5
+    --eval-iters ${EVAL_ITERS}
     --log-interval 1
     --save-interval 1000 
     --eval-interval 1000 
