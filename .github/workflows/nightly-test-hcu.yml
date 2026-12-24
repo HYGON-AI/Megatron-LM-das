@@ -199,6 +199,7 @@ jobs:
       CHECKPOINT_PATH: /tmp/das-hcu-ci/nightly-pretrain-${{ github.run_id }}-${{ github.run_attempt }}
       TRAINING_MODE: pretrain
       TRAIN_ITERS: "10"
+      TFLOPS_BASELINE: "108.7"
       LOAD_HF_WEIGHTS: "true"
       DIST_URL: localhost
       DIST_PORT: "29500"
@@ -222,6 +223,7 @@ jobs:
         run: bash tests/bw1100/ci/check_environment.sh
 
       - name: Run Qwen3-8B pretrain example
+        id: train
         shell: bash
         env:
           TEST_SCRIPT: tests/bw1100/nightly/run_qwen3.sh
@@ -229,9 +231,13 @@ jobs:
           set -euo pipefail
           export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
           mkdir -p "${DAS_HCU_CI_LOG_DIR}"
-          source tests/bw1100/ci/prepare_workspace.sh
-          bash "${TEST_SCRIPT}" 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
-          exit "${PIPESTATUS[0]}"
+          source tests/bw1100/ci/prepare_workspace.sh > "${DAS_HCU_CI_LOG_DIR}/prepare.log" 2>&1
+          bash "${TEST_SCRIPT}" > "${DAS_HCU_CI_LOG_DIR}/test.log" 2>&1
+
+      - name: Check training log
+        if: ${{ !cancelled() && steps.train.outcome != 'skipped' }}
+        shell: bash
+        run: python3 tests/bw1100/nightly/check_training_log.py "${DAS_HCU_CI_LOG_DIR}/test.log"
 
       - name: Cleanup
         if: always()
@@ -260,6 +266,7 @@ jobs:
       CHECKPOINT_PATH: /tmp/das-hcu-ci/nightly-sft-${{ github.run_id }}-${{ github.run_attempt }}
       TRAINING_MODE: sft
       TRAIN_ITERS: "10"
+      TFLOPS_BASELINE: "108.7"
       LOAD_HF_WEIGHTS: "true"
       DIST_URL: localhost
       DIST_PORT: "29501"
@@ -283,6 +290,7 @@ jobs:
         run: bash tests/bw1100/ci/check_environment.sh
 
       - name: Run Qwen3-8B SFT example
+        id: train
         shell: bash
         env:
           TEST_SCRIPT: tests/bw1100/nightly/run_qwen3.sh
@@ -290,9 +298,13 @@ jobs:
           set -euo pipefail
           export DAS_HCU_CI_LOG_DIR="${DAS_HCU_CI_LOG_DIR:-ci-logs/run}"
           mkdir -p "${DAS_HCU_CI_LOG_DIR}"
-          source tests/bw1100/ci/prepare_workspace.sh
-          bash "${TEST_SCRIPT}" 2>&1 | tee -a "${DAS_HCU_CI_LOG_DIR}/test.log"
-          exit "${PIPESTATUS[0]}"
+          source tests/bw1100/ci/prepare_workspace.sh > "${DAS_HCU_CI_LOG_DIR}/prepare.log" 2>&1
+          bash "${TEST_SCRIPT}" > "${DAS_HCU_CI_LOG_DIR}/test.log" 2>&1
+
+      - name: Check training log
+        if: ${{ !cancelled() && steps.train.outcome != 'skipped' }}
+        shell: bash
+        run: python3 tests/bw1100/nightly/check_training_log.py "${DAS_HCU_CI_LOG_DIR}/test.log"
 
       - name: Cleanup
         if: always()
@@ -319,6 +331,8 @@ jobs:
       BRIDGE_ROOT: ${{ github.workspace }}/3rdparty/Megatron-bridge-das
       BRIDGE_RECIPE: qwen35_text_9b_pretrain_8gpu_bw1100_bf16_config
       TRAIN_ITERS: "10"
+      TFLOPS_BASELINE: "146.7"
+      DAS_HCU_CI_LOG_DIR: ci-logs/nightly-qwen35-${{ github.run_id }}-${{ github.run_attempt }}
       LOCAL_HF_PATH: ${{ vars.DAS_QWEN35_9B_MODEL_PATH }}
     steps:
       - name: Checkout repository
@@ -357,8 +371,17 @@ jobs:
           git -C "${BRIDGE_ROOT}" submodule update --init --recursive --jobs 4
 
       - name: Run Qwen3.5-9B bridge pretrain example
+        id: train
         shell: bash
-        run: bash tests/bw1100/nightly/run_qwen35_bridge.sh
+        run: |
+          set -euo pipefail
+          mkdir -p "${DAS_HCU_CI_LOG_DIR}"
+          bash tests/bw1100/nightly/run_qwen35_bridge.sh > "${DAS_HCU_CI_LOG_DIR}/test.log" 2>&1
+
+      - name: Check training log
+        if: ${{ !cancelled() && steps.train.outcome != 'skipped' }}
+        shell: bash
+        run: python3 tests/bw1100/nightly/check_training_log.py "${DAS_HCU_CI_LOG_DIR}/test.log"
 
   # The three unit cases check out their own Megatron-LM (DAS_MEGATRON_LM_REF)
   # because this repo's 3rdparty pin predates KDA/DSA/mHC, then run the upstream
