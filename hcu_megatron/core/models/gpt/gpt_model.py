@@ -3,6 +3,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 from copy import deepcopy
 from collections import OrderedDict
+from functools import wraps
 from typing import Any, Callable, Literal, Optional
 
 import torch
@@ -932,3 +933,112 @@ class GPTModel:
             output_processor=output_processor,
             output_processor_context=output_processor_context,
         )
+
+
+def _gtp_vocab_group(model, weight):
+    from megatron.core import parallel_state
+
+    # The model group spans TP × GTP × PP. Vocabulary collectives must stay within one stage.
+    if (model.pg_collection.pp.size() == 1
+            and model.tp_group is parallel_state.get_tensor_model_parallel_group(False)
+            and weight.group is parallel_state.get_gtp_weight_remat_group(False)):
+        group = parallel_state.get_model_parallel_group(False)
+        if group is not None and group.size() == model.tp_group.size() * weight.group.size():
+            return group
+    return None
+
+
+def _configure_gtp_vocab(model, args):
+    from hcu_megatron.core.tensor_parallel.generalized_tensor_parallelism.shard_embedding import (
+        configure_vocab_gradient,
+    )
+
+    config = model.config
+    if ((not model.share_embeddings_and_output_weights and not getattr(args, 'gtp_shard_vocab', False))
+            or model.split_vocab_embedding
+            or config.mtp_num_layers or config.defer_embedding_wgrad_compute
+            or config.cuda_graph_impl not in (None, 'none')
+            or config.fp8 or getattr(config, 'fp4', None) or config.quant_recipe
+            or config.transformer_impl == 'inference_optimized'
+            or args.enable_vocab_parallel or args.parallel_linear_impl
+            or args.schedule_method == 'dualpipev'
+            or args.use_torch_fsdp2 or args.use_megatron_fsdp
+            # A tied weight can be read before its owner's parameter-gather hook.
+            or getattr(args, 'overlap_param_gather', False)):
+        return
+    if not (model.pre_process or model.post_process):
+        return
+    embedding = model.embedding.word_embeddings if model.pre_process else None
+    output = model.output_layer if model.post_process else None
+    if ((embedding is not None and type(embedding) is not tensor_parallel.VocabParallelEmbedding)
+            or (output is not None and type(output) is not tensor_parallel.ColumnParallelLinear)):
+        return
+    output_weight = None
+    if output is not None:
+        output_weight = (model.shared_embedding_or_output_weight()
+                         if model.share_embeddings_and_output_weights else output.weight)
+    weights = [embedding.weight] if embedding is not None else []
+    if output is not None and (embedding is None or output_weight is not embedding.weight):
+        weights.append(output_weight)
+    if any(not getattr(weight, 'is_gtp_weight_remat', False) or weight.group.size() <= 1
+           for weight in weights):
+        return
+
+    bound = getattr(args, 'gtp_vocab_token_bound', 0)
+    for weight in weights:
+        configure_vocab_gradient(weight, config.calculate_per_token_loss)
+    if embedding is not None:
+        embedding._gtp_local_vocab = True
+        embedding._gtp_vocab_token_bound = bound or None
+    if output is not None:
+        output._gtp_local_vocab = True
+        output._gtp_vocab_group = _gtp_vocab_group(model, output_weight)
+        output._gtp_vocab_token_bound = bound or None
+        # Pipelined microbatches would retain multiple score buffers simultaneously.
+        output._gtp_cache_logits = (
+            model.pg_collection.pp.size() == 1 and args.schedule_method == 'vanilla'
+            and not config.overlap_moe_expert_parallel_comm and not config.hybrid_context_parallel
+            and config.recompute_granularity is None and not config.fine_grained_activation_offloading
+            and not config.cpu_offloading
+        )
+        # The full-logits fallback already gathers the weight through autograd.
+        output.gtp_remat_size = 1
+        output.gradient_accumulation_fusion = False
+
+
+def gtp_model_init_wrapper(original):
+    @wraps(original)
+    def init(model, *args, **kwargs):
+        original(model, *args, **kwargs)
+        _configure_gtp_vocab(model, get_args())
+    return init
+
+
+def _gtp_training_loss(*, hidden_states, output_layer, output_weight, labels, **unused):
+    return output_layer(hidden_states, weight=output_weight, vocab_labels=labels)[0]
+
+
+def _with_full_gtp_vocab_weight(processor):
+    from hcu_megatron.core.tensor_parallel.layers import materialize_gtp_vocab_weight
+
+    @wraps(processor)
+    def process(*, output_layer, output_weight, **kwargs):
+        full_weight = materialize_gtp_vocab_weight(output_weight, output_layer.output_size_per_partition)
+        return processor(output_layer=output_layer, output_weight=full_weight, **kwargs)
+    return process
+
+
+def gtp_model_postprocess_wrapper(original):
+    @wraps(original)
+    def postprocess(model, *args, **kwargs):
+        if getattr(getattr(model, 'output_layer', None), '_gtp_local_vocab', False):
+            if kwargs.get('output_processor') is not None:
+                kwargs['output_processor'] = _with_full_gtp_vocab_weight(kwargs['output_processor'])
+            elif (not args and kwargs.get('labels') is not None
+                  and not kwargs.get('runtime_gather_output') and model.parallel_output
+                  and kwargs.get('inference_context') is None and not InferenceMode.is_active()
+                  and not model.config.use_mup and not model.config.cross_entropy_loss_fusion
+                  and not has_config_logger_enabled(model.config)):
+                kwargs['output_processor'] = _gtp_training_loss
+        return original(model, *args, **kwargs)
+    return postprocess
