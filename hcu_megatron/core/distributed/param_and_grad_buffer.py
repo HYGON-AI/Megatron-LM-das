@@ -164,6 +164,63 @@ def _param_and_grad_bucket_group_init_wrapper(_param_and_grad_bucket_group_init_
     return wrapper
 
 
+def _prepare_grad_sync(group):
+    # Local CUDA graph replay is asynchronous with respect to the outer
+    # autograd hooks. Wait before reading, scaling, or reducing gradients
+    # accumulated by a replay into this bucket.
+    current_stream = torch.cuda.current_stream()
+    waited_event_ids = set()
+    for bucket in group.buckets:
+        for param in bucket.params_list:
+            event = getattr(param, "_cudagraph_wgrad_ready_event", None)
+            if event is not None and id(event) not in waited_event_ids:
+                current_stream.wait_event(event)
+                waited_event_ids.add(id(event))
+
+    # Copy accumulated .main_grad into communication buffer before collective if
+    # .main_grad is not in .grad_data already (e.g., because we want to do local
+    # gradient accumulation in a higher precision).
+    for bucket in group.buckets:
+        for param in bucket.params_with_extra_main_grads:
+            if getattr(param, 'main_grad_copy_in_grad_buffer', None) is not None:
+                param.main_grad_copy_in_grad_buffer.copy_(param.main_grad)
+
+    if group.ddp_config.check_for_nan_in_grad or group.ddp_config.check_for_large_grads:
+        group.check_grads(
+            check_for_nan_or_inf=group.ddp_config.check_for_nan_in_grad,
+            check_for_large=group.ddp_config.check_for_large_grads,
+        )
+
+    # gradient_scaling_factor already takes into account whether we are computing
+    # an average or sum in the data-parallel collective.
+    # This mutates gradient communication state and must not be tracked by autograd.
+    with torch.no_grad():
+        for bucket in group.buckets:
+            if bucket.gradient_scaling_factor != 1.0:
+                bucket.grad_data *= bucket.gradient_scaling_factor
+
+
+def gtp_start_grad_sync_wrapper(original):
+    """Skip the all-reduce for synchronous, single-rank DP groups."""
+    @wraps(original)
+    def start_grad_sync(group, force_all_reduce=False):
+        args = get_args()
+        config = group.ddp_config
+        if (args.gtp_weight_remat_size <= 1
+                or (not args.gtp_shard_vocab and args.untie_embeddings_and_output_weights)
+                or config.use_distributed_optimizer
+                or config.overlap_grad_reduce or config.num_distributed_optimizer_instances != 1
+                or args.enable_dynamic_grad_comp or force_all_reduce
+                or group.grad_reduce_handle is not None
+                or group.previous_grad_reduce_bucket_group is not None
+                or torch.distributed.get_world_size(group=group.data_parallel_group) != 1):
+            return original(group, force_all_reduce=force_all_reduce)
+
+        # finish_grad_sync still copies staged gradients back to main_grad.
+        _prepare_grad_sync(group)
+    return start_grad_sync
+
+
 class _ParamAndGradBucketGroup:
 
     def start_grad_sync(self, force_all_reduce: Optional[bool] = False):
@@ -203,39 +260,7 @@ class _ParamAndGradBucketGroup:
             self.grad_reduce_handle is None
         ), "Should not have multiple communication calls outstanding at once"
 
-        # Local CUDA graph replay is asynchronous with respect to the outer
-        # autograd hooks. Wait before reading, scaling, or reducing gradients
-        # accumulated by a replay into this bucket.
-        current_stream = torch.cuda.current_stream()
-        waited_event_ids = set()
-        for bucket in self.buckets:
-            for param in bucket.params_list:
-                event = getattr(param, "_cudagraph_wgrad_ready_event", None)
-                if event is not None and id(event) not in waited_event_ids:
-                    current_stream.wait_event(event)
-                    waited_event_ids.add(id(event))
-
-        # Copy accumulated .main_grad into communication buffer before collective if
-        # .main_grad is not in .grad_data already (e.g., because we want to do local
-        # gradient accumulation in a higher precision).
-        for bucket in self.buckets:
-            for param in bucket.params_with_extra_main_grads:
-                if getattr(param, 'main_grad_copy_in_grad_buffer', None) is not None:
-                    param.main_grad_copy_in_grad_buffer.copy_(param.main_grad)
-
-        if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
-            self.check_grads(
-                check_for_nan_or_inf=self.ddp_config.check_for_nan_in_grad,
-                check_for_large=self.ddp_config.check_for_large_grads,
-            )
-
-        # gradient_scaling_factor already takes into account whether we are computing
-        # an average or sum in the data-parallel collective.
-        # This mutates gradient communication state and must not be tracked by autograd.
-        with torch.no_grad():
-            for bucket in self.buckets:
-                if bucket.gradient_scaling_factor != 1.0:
-                    bucket.grad_data *= bucket.gradient_scaling_factor
+        _prepare_grad_sync(self)
 
         # Decide reduce_op.
         reduce_op = torch.distributed.ReduceOp.SUM

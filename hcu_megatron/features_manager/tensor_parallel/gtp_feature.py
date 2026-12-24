@@ -39,22 +39,33 @@ class GTPFeature(AbstractFeature):
         if not self._enabled(args):
             return
 
-        from hcu_megatron.core.tensor_parallel.generalized_tensor_parallelism import integration
-        from hcu_megatron.core.tensor_parallel.generalized_tensor_parallelism.grad_sync import (
-            start_grad_sync_wrapper,
+        from hcu_megatron.core.distributed.param_and_grad_buffer import gtp_start_grad_sync_wrapper
+        from hcu_megatron.core.models.gpt.gpt_model import (
+            gtp_model_init_wrapper,
+            gtp_model_postprocess_wrapper,
+        )
+        from hcu_megatron.core.tensor_parallel.layers import (
+            gtp_vocab_embedding_forward_wrapper,
+            gtp_column_parallel_linear_forward_wrapper,
         )
 
-        gpt = 'megatron.core.models.gpt.gpt_model.GPTModel'
-        layers = 'megatron.core.tensor_parallel.layers'
-        patch_manager.register_patch(gpt + '.__init__', integration.model_init_wrapper, apply_wrapper=True)
-        patch_manager.register_patch(gpt + '._postprocess', integration.postprocess_wrapper, apply_wrapper=True)
         patch_manager.register_patch(
-            layers + '.VocabParallelEmbedding.forward', integration.embedding_forward_wrapper, apply_wrapper=True,
+            'megatron.core.models.gpt.gpt_model.GPTModel.__init__',
+            gtp_model_init_wrapper, apply_wrapper=True,
         )
         patch_manager.register_patch(
-            layers + '.ColumnParallelLinear.forward', integration.output_forward_wrapper, apply_wrapper=True,
+            'megatron.core.models.gpt.gpt_model.GPTModel._postprocess',
+            gtp_model_postprocess_wrapper, apply_wrapper=True,
+        )
+        patch_manager.register_patch(
+            'megatron.core.tensor_parallel.layers.VocabParallelEmbedding.forward',
+            gtp_vocab_embedding_forward_wrapper, apply_wrapper=True,
+        )
+        patch_manager.register_patch(
+            'megatron.core.tensor_parallel.layers.ColumnParallelLinear.forward',
+            gtp_column_parallel_linear_forward_wrapper, apply_wrapper=True,
         )
         patch_manager.register_patch(
             'megatron.core.distributed.param_and_grad_buffer._ParamAndGradBucketGroup.start_grad_sync',
-            start_grad_sync_wrapper, apply_wrapper=True,
+            gtp_start_grad_sync_wrapper, apply_wrapper=True,
         )

@@ -4,6 +4,7 @@
 import os
 import socket
 import warnings
+from functools import wraps
 from typing import Callable, List, Optional
 
 try:
@@ -14,6 +15,7 @@ except ImportError:
 import torch
 from torch.nn.parameter import Parameter
 
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.parallel_state import (
     get_global_memory_buffer,
@@ -34,6 +36,7 @@ from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
     reduce_from_tensor_model_parallel_region,
     gather_from_tensor_model_parallel_region,
+    gather_from_sequence_parallel_region,
     scatter_to_tensor_model_parallel_region,
 )
 from megatron.core.tensor_parallel import (
@@ -161,6 +164,60 @@ class VocabParallelEmbedding:
             # chain in fwd, and its bwd bypasses all_gather_and_prefetch_bwd
             # via GTPEmbeddingWeight.backward.
             self.weight._need_weight_prefetch = False
+
+
+def _gtp_training_forward(module):
+    return module.training and torch.is_grad_enabled() and not InferenceMode.is_active()
+
+
+def gtp_vocab_embedding_forward_wrapper(original):
+    from .generalized_tensor_parallelism import shard_embedding
+
+    @wraps(original)
+    def forward(embedding, input_):
+        if not getattr(embedding, '_gtp_local_vocab', False):
+            return original(embedding, input_)
+        shard_embedding.configure_vocab_gradient(embedding.weight, embedding.config.calculate_per_token_loss)
+        capacity = embedding._gtp_vocab_token_bound if _gtp_training_forward(embedding) else None
+        return shard_embedding.lookup_shard(embedding, input_, capacity=capacity)
+    return forward
+
+
+def materialize_gtp_vocab_weight(weight, rows):
+    if not getattr(weight, 'is_gtp_weight_remat', False):
+        return weight
+    full = gather_from_sequence_parallel_region(weight.view_as(weight), group=weight.group)
+    return full[:rows]
+
+
+def gtp_column_parallel_linear_forward_wrapper(original):
+    from .generalized_tensor_parallelism import shard_embedding, vocab_loss
+
+    @wraps(original)
+    def forward(layer, input_, weight=None, runtime_gather_output=None, *, vocab_labels=None):
+        if not getattr(layer, '_gtp_local_vocab', False):
+            return original(layer, input_, weight=weight, runtime_gather_output=runtime_gather_output)
+        if weight is None:
+            weight = layer.weight
+        rows = layer.output_size_per_partition
+        if getattr(weight, 'is_gtp_weight_remat', False):
+            shard_embedding.configure_vocab_gradient(weight, layer.config.calculate_per_token_loss)
+        if vocab_labels is None:
+            return original(
+                layer, input_, weight=materialize_gtp_vocab_weight(weight, rows),
+                runtime_gather_output=runtime_gather_output,
+            )
+        first, count = shard_embedding.local_vocab_range(weight, layer.tp_group.rank() * rows, rows)
+        training = _gtp_training_forward(layer)
+        loss = vocab_loss.local_vocab_cross_entropy(
+            input_, weight.view_as(weight), vocab_labels, tp_group=layer.tp_group,
+            remat_group=weight.group, vocab_start=first, valid_rows=count,
+            sequence_parallel=layer.sequence_parallel, reduce_hidden_grad=not layer.disable_grad_reduce,
+            token_capacity=layer._gtp_vocab_token_bound if training else None, vocab_group=layer._gtp_vocab_group,
+            cache_logits=training and getattr(layer, '_gtp_cache_logits', False),
+        )
+        return loss, None
+    return forward
 
 
 def get_tensor_model_parallel_node_size(group=None):
