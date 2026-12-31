@@ -29,6 +29,22 @@ Supports LLM pre-training, LLM SFT, and VLM SFT.
 
 See [docs/getting-started.md](./docs/getting-started.md) for detailed usage.
 
+### Packed text operators
+
+The [Qwen4 example in Megatron-bridge-das](https://github.com/HYGON-AI/Megatron-bridge-das/tree/dev/examples_hcu/qwen4_35b_a3b)
+can import these operators directly with the Bridge checkout's pinned Core.
+Add this repository root to `PYTHONPATH` for the optimized run.
+
+- `hcu_megatron.core.transformer.moe.packed_dispatcher.PackedAllToAllDispatcher`
+  requires dropless, fixed top-k all-to-all routing, expert TP of one, multiple
+  local experts, and no fused permutations or shared-expert overlap.
+- `hcu_megatron.core.fusions.packed_linear_cross_entropy.packed_linear_cross_entropy`
+  requires HCU TileLang, BF16 activations and an unsharded, bias-free BF16
+  output projection. Pass shifted int64 targets with `-100` for ignored rows.
+  The caller normalizes the returned sum by the global supervised token count.
+
+Both operators are opt-in. The default dispatcher and loss remain unchanged.
+
 ## Upstream Attribution
 
 This repository is based on the following fixed upstream baseline:

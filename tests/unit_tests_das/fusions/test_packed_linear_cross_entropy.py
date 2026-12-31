@@ -9,17 +9,22 @@ from torch.nn import functional as F
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.hip, reason="Requires an HCU")
-@pytest.mark.parametrize("all_ignored", [False, True])
-def test_packed_linear_cross_entropy(all_ignored: bool) -> None:
+@pytest.mark.parametrize(("vocab", "all_ignored"), [(2176, False), (2176, True), (33024, False)])
+def test_packed_linear_cross_entropy(vocab: int, all_ignored: bool) -> None:
     """Cover partial vocabulary/row tiles, masked labels and the empty case."""
     pytest.importorskip("tilelang")
     from hcu_megatron.core.fusions.packed_linear_cross_entropy import packed_linear_cross_entropy
 
     torch.manual_seed(13)
     x = torch.randn(157, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    w = (torch.randn(2176, 256, device="cuda", dtype=torch.bfloat16) * 0.05).requires_grad_()
+    w = (torch.randn(vocab, 256, device="cuda", dtype=torch.bfloat16) * 0.05).requires_grad_()
     labels = torch.randint(w.size(0), (x.size(0),), device="cuda")
     labels[:: 1 if all_ignored else 7] = -100
+    if not all_ignored:
+        # Pin targets on both sides of the 32K backward slice boundary.
+        labels[1] = vocab - 1
+        if vocab > 32768:
+            labels[2:4] = torch.tensor([32767, 32768], device=x.device)
     ref = F.cross_entropy(F.linear(x.float(), w.float()), labels, reduction="sum")
     out = packed_linear_cross_entropy(x, w, labels)
     torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
